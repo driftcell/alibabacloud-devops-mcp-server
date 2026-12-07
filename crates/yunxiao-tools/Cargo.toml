@@ -8,6 +8,7 @@ authors.workspace = true
 
 [dependencies]
 askama.workspace = true
+jiff.workspace = true
 futures.workspace = true
 schemars.workspace = true
 serde.workspace = true

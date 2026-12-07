@@ -1,3 +1,4 @@
+mod effort;
 mod oss;
 mod platform;
 mod project;
@@ -11,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
 
+pub use effort::EffortRecord;
 pub use oss::{OssClient, OssError, OssImage};
 pub use platform::{Organization, PlatformUser};
 pub use project::{Project, ProjectCreator, ProjectPage, ProjectStatus, WorkItemCountScope};

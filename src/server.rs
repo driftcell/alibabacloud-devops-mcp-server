@@ -9,8 +9,8 @@ use rmcp::{
 use serde::Serialize;
 use yunxiao_client::ApiContext;
 use yunxiao_tools::{
-    AboutMe, PlatformTools, ProjectOverview, ProjectOverviewArgs, ProjectTools, RenderMarkdown,
-    TaskDetail, TaskGetArgs, TaskTools,
+    AboutMe, EffortMonthly, EffortMonthlyArgs, EffortTools, PlatformTools, ProjectOverview,
+    ProjectOverviewArgs, ProjectTools, RenderMarkdown, TaskDetail, TaskGetArgs, TaskTools,
 };
 
 #[derive(Clone)]
@@ -18,12 +18,18 @@ pub struct YunxiaoServer {
     platform: PlatformTools,
     project: ProjectTools,
     task: TaskTools,
+    effort: EffortTools,
 }
 
 #[tool_router]
 impl YunxiaoServer {
-    pub fn new(platform: PlatformTools, project: ProjectTools, task: TaskTools) -> Self {
-        Self { platform, project, task }
+    pub fn new(
+        platform: PlatformTools,
+        project: ProjectTools,
+        task: TaskTools,
+        effort: EffortTools,
+    ) -> Self {
+        Self { platform, project, task, effort }
     }
 
     /// Return the current user and organization context.
@@ -97,6 +103,32 @@ impl YunxiaoServer {
         }
         .await;
         into_call_result("task.get", result)
+    }
+
+    /// Return the current user's actual effort for a calendar month.
+    ///
+    /// The month uses Asia/Shanghai dates and defaults to the current month. The current month is
+    /// reported through today; past months cover the full month. `concise` returns daily totals,
+    /// while `detailed` also includes records with work item serial numbers and subjects.
+    #[tool(
+        name = "effort.monthly",
+        title = "Monthly effort",
+        output_schema = schema_for_output::<EffortMonthly>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn effort_monthly(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<EffortMonthlyArgs>,
+    ) -> CallToolResult {
+        let result = async {
+            let context = api_context(&context)?;
+            let report =
+                self.effort.monthly(&context, args).await.map_err(|error| error.to_string())?;
+            tool_result(&report)
+        }
+        .await;
+        into_call_result("effort.monthly", result)
     }
 }
 

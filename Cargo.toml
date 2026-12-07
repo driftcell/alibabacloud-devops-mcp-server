@@ -22,6 +22,7 @@ anyhow = "1"
 askama = "0.16"
 axum = "0.8"
 base64 = "0.23"
+jiff = "1"
 futures = "0.3"
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "rustls"] }
