@@ -1,0 +1,35 @@
+# Version control
+.git
+.gitignore
+
+# Docker build files
+Dockerfile
+.dockerignore
+
+# Rust build artifacts
+target
+rustc-ice-*.txt
+
+# Local environments and secrets
+.env
+.env.*
+.direnv
+.rustup
+
+# Editors and local tooling
+.idea
+.vscode
+.claude
+.rules
+AGENTS.md
+CLAUDE.md
+justfile
+clippy.toml
+
+# Temporary files
+.DS_Store
+*.dSYM
+*.pdb
+*.log
+*.swp
+*.tmp
