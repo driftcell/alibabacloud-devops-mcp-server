@@ -229,7 +229,7 @@ pub enum ProjectError {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectOverviewArgs {
     /// Central-edition organization ID. Defaults to the current user's last-used organization.
     /// Ignored for Region editions.
@@ -241,7 +241,7 @@ pub struct ProjectOverviewArgs {
     pub name: Option<String>,
 
     /// Page window. Defaults to page 1 with 10 projects per page.
-    #[serde(default)]
+    #[serde(default, flatten)]
     pub pagination: Pagination,
 
     /// `concise` returns only the project list; `detailed` adds current-user statistics.
@@ -378,24 +378,28 @@ mod tests {
     }
 
     #[test]
-    fn input_defaults_and_rejects_unknown_fields() {
+    fn input_defaults_and_accepts_flattened_pagination() {
         let args: ProjectOverviewArgs = serde_json::from_value(json!({})).expect("defaults");
         assert_eq!(args.pagination.page, 1);
         assert_eq!(args.pagination.per_page, 10);
         assert_eq!(args.format, ResponseFormat::Concise);
 
-        assert!(serde_json::from_value::<ProjectOverviewArgs>(json!({"unknown": true})).is_err());
-        assert!(
-            serde_json::from_value::<ProjectOverviewArgs>(json!({"pagination": {"unknown": true}}))
-                .is_err()
-        );
+        let args: ProjectOverviewArgs = serde_json::from_value(json!({
+            "page": 2,
+            "perPage": 20,
+            "unknown": true
+        }))
+        .expect("flattened pagination and unknown fields are accepted");
+        assert_eq!(args.pagination.page, 2);
+        assert_eq!(args.pagination.per_page, 20);
         assert!(serde_json::from_value::<ProjectOverviewArgs>(json!({"format": "full"})).is_err());
     }
 
     #[test]
     fn validates_page_size_for_each_format() {
         let mut args: ProjectOverviewArgs = serde_json::from_value(json!({
-            "pagination": {"page": 0, "perPage": 0}
+            "page": 0,
+            "perPage": 0
         }))
         .expect("deserialize");
         assert!(matches!(args.validate(), Err(ProjectError::InvalidPage)));

@@ -5,7 +5,7 @@ pub const DEFAULT_PAGE: u32 = 1;
 pub const DEFAULT_PER_PAGE: u32 = 10;
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Pagination {
     /// 1-based page number. Defaults to 1.
     #[serde(default = "default_page")]
