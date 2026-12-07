@@ -1,9 +1,7 @@
-use std::sync::Arc;
-
 use rmcp::{
     RoleServer, ServerHandler,
     handler::server::{tool::schema_for_output, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, JsonObject},
+    model::{CallToolResult, ContentBlock},
     service::RequestContext,
     tool, tool_handler, tool_router,
 };
@@ -32,7 +30,7 @@ impl YunxiaoServer {
     #[tool(
         name = "platform.about_me",
         title = "About me",
-        output_schema = about_me_output_schema(),
+        output_schema = schema_for_output::<AboutMe>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = true)
     )]
     async fn about_me(&self, context: RequestContext<RoleServer>) -> CallToolResult {
@@ -54,7 +52,7 @@ impl YunxiaoServer {
     #[tool(
         name = "project.overview",
         title = "Project overview",
-        output_schema = project_overview_output_schema(),
+        output_schema = schema_for_output::<ProjectOverview>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = true)
     )]
     async fn project_overview(
@@ -101,14 +99,6 @@ fn into_call_result(tool_name: &str, result: Result<CallToolResult, String>) -> 
     result.unwrap_or_else(|message| {
         CallToolResult::error(vec![ContentBlock::text(format!("{tool_name} failed: {message}"))])
     })
-}
-
-fn about_me_output_schema() -> Arc<JsonObject> {
-    schema_for_output::<AboutMe>()
-}
-
-fn project_overview_output_schema() -> Arc<JsonObject> {
-    schema_for_output::<ProjectOverview>()
 }
 
 #[tool_handler(name = "yunxiao-mcp-server")]
