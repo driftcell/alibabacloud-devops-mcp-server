@@ -1,5 +1,4 @@
 set default-list := true
-set dotenv-load := true
 
 alias c := check
 alias r := run
@@ -11,7 +10,7 @@ check:
     @echo ">> fmt"
     @cargo fmt --all -- --check
     @echo ">> clippy"
-    @cargo clippy --all-targets --all-features -- -D warnings
+    @cargo clippy --workspace --all-targets --all-features -- -D warnings
     @echo ">> test"
     @just test
 

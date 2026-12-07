@@ -1,3 +1,44 @@
-fn main() {
-    println!("Hello, world!");
+mod http;
+mod server;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use axum::{Router, middleware};
+use rmcp::transport::{
+    StreamableHttpServerConfig, StreamableHttpService,
+    streamable_http_server::session::never::NeverSessionManager,
+};
+use server::YunxiaoServer;
+use tokio::net::TcpListener;
+use yunxiao_tools::PlatformTools;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(std::io::stderr)
+        .init();
+
+    let platform = PlatformTools::new()?;
+    let mut config = StreamableHttpServerConfig::default();
+    config.legacy_session_mode = false;
+    config.json_response = true;
+    let service = StreamableHttpService::new(
+        move || Ok::<_, std::io::Error>(YunxiaoServer::new(platform.clone())),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    );
+
+    let app = Router::new()
+        .route_service("/mcp", service.clone())
+        .route_service("/{org}/mcp", service)
+        .route_layer(middleware::from_fn(http::require_bearer));
+
+    let address = "0.0.0.0:3000";
+    let listener = TcpListener::bind(address).await?;
+    tracing::info!(address, "yunxiao-mcp-server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
 }

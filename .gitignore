@@ -23,6 +23,7 @@ Temporary Items
 .claude/settings.local.json
 .direnv/
 .env
+.env.*
 .envrc
 .idea/
 
