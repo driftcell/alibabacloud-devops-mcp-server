@@ -1,16 +1,20 @@
 mod platform;
+mod project;
 
 use std::{borrow::Cow, fmt, time::Duration};
 
-use http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header::AUTHORIZATION};
 use reqwest::{Client, redirect::Policy};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use thiserror::Error;
 
 pub use platform::{Organization, PlatformUser};
+pub use project::{Project, ProjectCreator, ProjectPage, ProjectStatus, WorkItemCountScope};
 
 const CENTRAL_BASE_URL: &str = "https://openapi-rdc.aliyuncs.com";
 const ORGANIZATIONS_PATH: &str = "/oapi/v1/platform/organizations";
+const MAX_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ApiSite {
@@ -80,8 +84,18 @@ impl fmt::Debug for ApiContext {
 pub enum ClientError {
     #[error("invalid Region organization in request path")]
     InvalidRegionOrganization,
+    #[error("organizationId is required for the central edition")]
+    MissingOrganizationId,
+    #[error("organizationId must be a 24-character hexadecimal string")]
+    InvalidOrganizationId,
     #[error("failed to build Yunxiao HTTP client")]
     Build(#[source] reqwest::Error),
+    #[error("failed to serialize {path} request")]
+    Encode {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("{path} request failed")]
     Request {
         path: String,
@@ -98,6 +112,10 @@ pub enum ClientError {
     },
     #[error("invalid pagination response from {ORGANIZATIONS_PATH}: {0}")]
     Pagination(&'static str),
+    #[error("{path} response is missing the {name} header")]
+    MissingHeader { path: String, name: &'static str },
+    #[error("{path} response contains an invalid {name} header")]
+    InvalidHeader { path: String, name: &'static str },
     #[error("organization listing is only available in the central edition")]
     OrganizationsUnsupported,
 }
@@ -123,34 +141,128 @@ impl YunxiaoClient {
     where
         T: DeserializeOwned,
     {
+        self.send(context, Method::GET, path, None).await
+    }
+
+    async fn post_read_only<T>(
+        &self,
+        context: &ApiContext,
+        path: &str,
+        body: &Value,
+    ) -> Result<(T, HeaderMap), ClientError>
+    where
+        T: DeserializeOwned,
+    {
+        self.send(context, Method::POST, path, Some(body)).await
+    }
+
+    async fn send<T>(
+        &self,
+        context: &ApiContext,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(T, HeaderMap), ClientError>
+    where
+        T: DeserializeOwned,
+    {
         let url = format!("{}{path}", context.site.base_url());
-        let response = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, context.authorization.clone())
-            .send()
-            .await
-            .map_err(|source| ClientError::Request { path: path.to_owned(), source })?;
+        let mut attempt = 1_u8;
 
-        let status = response.status();
-        let headers = response.headers().clone();
-        if !status.is_success() {
-            let body = response
-                .text()
+        loop {
+            let mut request = self
+                .http
+                .request(method.clone(), &url)
+                .header(AUTHORIZATION, context.authorization.clone());
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(source) => {
+                    if attempt < MAX_ATTEMPTS && retryable_error(&source) {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(ClientError::Request { path: path.to_owned(), source });
+                }
+            };
+
+            let status = response.status();
+            let headers = response.headers().clone();
+            if attempt < MAX_ATTEMPTS && retryable_status(status) {
+                tokio::time::sleep(retry_delay(attempt, Some(&headers))).await;
+                attempt += 1;
+                continue;
+            }
+
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_else(|error| {
+                    format!("failed to read upstream error response: {error}")
+                });
+                return Err(ClientError::Upstream {
+                    path: path.to_owned(),
+                    status,
+                    body: truncate(&body, 2_048),
+                });
+            }
+
+            return response
+                .json::<T>()
                 .await
-                .unwrap_or_else(|error| format!("failed to read upstream error response: {error}"));
-            return Err(ClientError::Upstream {
-                path: path.to_owned(),
-                status,
-                body: truncate(&body, 2_048),
-            });
+                .map(|data| (data, headers))
+                .map_err(|source| ClientError::Decode { path: path.to_owned(), source });
         }
+    }
+}
 
-        response
-            .json::<T>()
-            .await
-            .map(|data| (data, headers))
-            .map_err(|source| ClientError::Decode { path: path.to_owned(), source })
+fn retryable_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_timeout()
+}
+
+fn retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn retry_delay(attempt: u8, headers: Option<&HeaderMap>) -> Duration {
+    const MAX_DELAY: Duration = Duration::from_secs(2);
+
+    if let Some(seconds) = headers
+        .and_then(|headers| headers.get("retry-after"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(seconds).min(MAX_DELAY);
+    }
+
+    Duration::from_millis(100 * 2_u64.pow(u32::from(attempt.saturating_sub(1))))
+}
+
+pub(crate) fn projex_path(
+    context: &ApiContext,
+    organization_id: Option<&str>,
+    path: &str,
+) -> Result<String, ClientError> {
+    match context.site() {
+        ApiSite::Central => {
+            let organization_id = organization_id.ok_or(ClientError::MissingOrganizationId)?;
+            if organization_id.len() != 24
+                || !organization_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(ClientError::InvalidOrganizationId);
+            }
+            Ok(format!("/oapi/v1/projex/organizations/{organization_id}{path}"))
+        }
+        ApiSite::Region { .. } => Ok(format!("/oapi/v1/projex{path}")),
     }
 }
 
@@ -195,5 +307,54 @@ mod tests {
         let debug = format!("{context:?}");
         assert!(!debug.contains("secret-token"));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn projex_paths_support_both_editions() {
+        let central = ApiContext::new(ApiSite::Central, HeaderValue::from_static("Bearer secret"));
+        assert_eq!(
+            projex_path(&central, Some("685cac170efe727709626f5b"), "/projects:search").unwrap(),
+            "/oapi/v1/projex/organizations/685cac170efe727709626f5b/projects:search"
+        );
+
+        let region = ApiContext::new(
+            ApiSite::region("example-org").unwrap(),
+            HeaderValue::from_static("Bearer secret"),
+        );
+        assert_eq!(
+            projex_path(&region, None, "/projects:search").unwrap(),
+            "/oapi/v1/projex/projects:search"
+        );
+    }
+
+    #[test]
+    fn retries_only_transient_statuses() {
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(retryable_status(status));
+        }
+        for status in [
+            StatusCode::OK,
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_IMPLEMENTED,
+        ] {
+            assert!(!retryable_status(status));
+        }
+    }
+
+    #[test]
+    fn retry_after_is_capped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("30"));
+        assert_eq!(retry_delay(1, Some(&headers)), Duration::from_secs(2));
+        assert_eq!(retry_delay(2, None), Duration::from_millis(200));
     }
 }

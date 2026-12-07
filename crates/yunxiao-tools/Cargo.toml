@@ -8,5 +8,12 @@ authors.workspace = true
 
 [dependencies]
 askama.workspace = true
+futures.workspace = true
+schemars.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 yunxiao-client.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

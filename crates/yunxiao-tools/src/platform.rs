@@ -1,4 +1,5 @@
 use askama::Template;
+use schemars::JsonSchema;
 use serde::Serialize;
 use yunxiao_client::{ApiContext, ClientError, YunxiaoClient};
 
@@ -10,8 +11,8 @@ pub struct PlatformTools {
 }
 
 impl PlatformTools {
-    pub fn new() -> Result<Self, ClientError> {
-        Ok(Self { client: YunxiaoClient::new()? })
+    pub fn new(client: YunxiaoClient) -> Self {
+        Self { client }
     }
 
     pub async fn about_me(&self, context: &ApiContext) -> Result<AboutMe, ClientError> {
@@ -40,7 +41,7 @@ impl PlatformTools {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AboutMe {
     pub user: UserSummary,
@@ -61,13 +62,13 @@ impl RenderMarkdown for AboutMe {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct UserSummary {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct OrganizationSummary {
     pub id: String,
     pub name: String,
@@ -103,7 +104,7 @@ mod tests {
 
         assert_eq!(
             markdown,
-            "## User\n\nExample User (`user-id`)\n\n## Organizations\n\n- Organization A (`org-a`) — current\n- Organization B (`org-b`)\n"
+            "## User\nExample User (`user-id`)\n\n## Organizations\n\n- Organization A (`org-a`) [Current]\n- Organization B (`org-b`)"
         );
     }
 
@@ -112,7 +113,7 @@ mod tests {
         let markdown = about_me(Some(Vec::new())).render_markdown().expect("render template");
         assert_eq!(
             markdown,
-            "## User\n\nExample User (`user-id`)\n\n## Organizations\n\nNo joined organizations.\n"
+            "## User\nExample User (`user-id`)\n\n## Organizations\n\nNo joined organizations."
         );
     }
 
@@ -121,7 +122,7 @@ mod tests {
         let markdown = about_me(None).render_markdown().expect("render template");
         assert_eq!(
             markdown,
-            "## User\n\nExample User (`user-id`)\n\n## Organization\n\nLast used: `org-a`\n"
+            "## User\nExample User (`user-id`)\n\n## Organization\nLast active ID: `org-a`"
         );
     }
 }
