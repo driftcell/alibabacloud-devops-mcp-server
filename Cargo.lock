@@ -2216,6 +2216,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2224,6 +2225,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "http",
  "rmcp",
  "serde",
@@ -2246,6 +2248,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "url",
  "yunxiao-client",
 ]
 

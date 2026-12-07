@@ -12,7 +12,7 @@ use rmcp::transport::{
 use server::YunxiaoServer;
 use tokio::net::TcpListener;
 use yunxiao_client::YunxiaoClient;
-use yunxiao_tools::{PlatformTools, ProjectTools};
+use yunxiao_tools::{PlatformTools, ProjectTools, TaskTools};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -24,9 +24,16 @@ async fn main() -> Result<()> {
 
     let client = YunxiaoClient::new()?;
     let platform = PlatformTools::new(client.clone());
-    let project = ProjectTools::new(client);
+    let project = ProjectTools::new(client.clone());
+    let task = TaskTools::new(client)?;
     let service = StreamableHttpService::new(
-        move || Ok::<_, std::io::Error>(YunxiaoServer::new(platform.clone(), project.clone())),
+        move || {
+            Ok::<_, std::io::Error>(YunxiaoServer::new(
+                platform.clone(),
+                project.clone(),
+                task.clone(),
+            ))
+        },
         Arc::new(NeverSessionManager::default()),
         {
             let mut config = StreamableHttpServerConfig::default();

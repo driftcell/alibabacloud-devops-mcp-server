@@ -21,6 +21,7 @@ authors = ["driftcell <driftcell@icloud.com>"]
 anyhow = "1"
 askama = "0.16"
 axum = "0.8"
+base64 = "0.23"
 futures = "0.3"
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "rustls"] }
@@ -32,12 +33,14 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+url = "2"
 yunxiao-client = { path = "crates/yunxiao-client" }
 yunxiao-tools = { path = "crates/yunxiao-tools" }
 
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 http.workspace = true
 rmcp.workspace = true
 serde.workspace = true

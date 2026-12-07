@@ -1,5 +1,7 @@
+mod oss;
 mod platform;
 mod project;
+mod workitem;
 
 use std::{borrow::Cow, fmt, time::Duration};
 
@@ -9,8 +11,15 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
 
+pub use oss::{OssClient, OssError, OssImage};
 pub use platform::{Organization, PlatformUser};
 pub use project::{Project, ProjectCreator, ProjectPage, ProjectStatus, WorkItemCountScope};
+pub use workitem::{
+    ExternalRelationCategory, WorkItem, WorkItemAttachment, WorkItemComment, WorkItemCreator,
+    WorkItemCustomField, WorkItemExternalRelation, WorkItemFieldValue, WorkItemFile, WorkItemLabel,
+    WorkItemNamedItem, WorkItemRelation, WorkItemRelationType, WorkItemStatus,
+    WorkItemTestcaseRelation, WorkItemUser,
+};
 
 const CENTRAL_BASE_URL: &str = "https://openapi-rdc.aliyuncs.com";
 const ORGANIZATIONS_PATH: &str = "/oapi/v1/platform/organizations";
@@ -88,6 +97,8 @@ pub enum ClientError {
     MissingOrganizationId,
     #[error("organizationId must be a 24-character hexadecimal string")]
     InvalidOrganizationId,
+    #[error("work item or file id contains invalid characters")]
+    InvalidWorkItemId,
     #[error("failed to build Yunxiao HTTP client")]
     Build(#[source] reqwest::Error),
     #[error("failed to serialize {path} request")]

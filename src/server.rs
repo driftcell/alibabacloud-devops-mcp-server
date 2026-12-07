@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::{
     RoleServer, ServerHandler,
     handler::server::{tool::schema_for_output, wrapper::Parameters},
@@ -9,18 +10,20 @@ use serde::Serialize;
 use yunxiao_client::ApiContext;
 use yunxiao_tools::{
     AboutMe, PlatformTools, ProjectOverview, ProjectOverviewArgs, ProjectTools, RenderMarkdown,
+    TaskDetail, TaskGetArgs, TaskTools,
 };
 
 #[derive(Clone)]
 pub struct YunxiaoServer {
     platform: PlatformTools,
     project: ProjectTools,
+    task: TaskTools,
 }
 
 #[tool_router]
 impl YunxiaoServer {
-    pub fn new(platform: PlatformTools, project: ProjectTools) -> Self {
-        Self { platform, project }
+    pub fn new(platform: PlatformTools, project: ProjectTools, task: TaskTools) -> Self {
+        Self { platform, project, task }
     }
 
     /// Return the current user and organization context.
@@ -69,6 +72,32 @@ impl YunxiaoServer {
         .await;
         into_call_result("project.overview", result)
     }
+
+    /// Return a work item with its description, comments, attachments, and related resources.
+    ///
+    /// The `id` accepts an internal work item ID or a serial number such as HHPX-1779. Relations
+    /// are included by default. Images use pre-signed OSS URLs unless `imageMode` is `mcp`, which
+    /// downloads them and returns native MCP image content blocks.
+    #[tool(
+        name = "task.get",
+        title = "Get work item",
+        output_schema = schema_for_output::<TaskDetail>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn task_get(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<TaskGetArgs>,
+    ) -> CallToolResult {
+        let result = async {
+            let context = api_context(&context)?;
+            let mut detail =
+                self.task.get(&context, args).await.map_err(|error| error.to_string())?;
+            task_result(&mut detail)
+        }
+        .await;
+        into_call_result("task.get", result)
+    }
 }
 
 fn api_context(context: &RequestContext<RoleServer>) -> Result<ApiContext, String> {
@@ -91,6 +120,37 @@ where
     let structured = serde_json::to_value(value)
         .map_err(|error| format!("failed to serialize structured content: {error}"))?;
     let mut result = CallToolResult::success(vec![ContentBlock::text(markdown)]);
+    result.structured_content = Some(structured);
+    Ok(result)
+}
+
+fn task_result(detail: &mut TaskDetail) -> Result<CallToolResult, String> {
+    let markdown =
+        detail.render_markdown().map_err(|error| format!("failed to render Markdown: {error}"))?;
+    let mut blocks = Vec::new();
+    let mut remaining = markdown.as_str();
+
+    for media in detail.media_mut().filter(|media| media.downloaded.is_some()) {
+        let marker = media.marker.clone();
+        let position =
+            remaining.find(&marker).ok_or_else(|| format!("missing media marker {marker}"))?;
+        let end = position + marker.len();
+        blocks.push(ContentBlock::text(&remaining[..end]));
+        let image =
+            media.downloaded.take().ok_or_else(|| format!("missing downloaded image {marker}"))?;
+        blocks.push(ContentBlock::image(BASE64.encode(image.bytes), image.mime_type));
+        media.content_block_index = Some(blocks.len() - 1);
+        remaining = &remaining[end..];
+    }
+
+    if blocks.is_empty() {
+        blocks.push(ContentBlock::text(markdown));
+    } else if !remaining.is_empty() {
+        blocks.push(ContentBlock::text(remaining));
+    }
+    let structured = serde_json::to_value(detail)
+        .map_err(|error| format!("failed to serialize structured content: {error}"))?;
+    let mut result = CallToolResult::success(blocks);
     result.structured_content = Some(structured);
     Ok(result)
 }
