@@ -23,31 +23,61 @@
 
 ## 快速开始
 
-前置要求：[Rust](https://www.rust-lang.org/)（1.100.1+）。
+服务通过 Streamable HTTP 暴露 MCP 端点，提供三种使用方式：
 
-### 1. 启动服务
+### 1. 选择部署或试用方式
+
+#### 方式一：一键部署到 Railway（推荐）
+
+点击下方按钮，将独立实例部署到你自己的 Railway 账号（免装 Rust，Token 仅经过你自己的服务实例）：
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/M2dtJX)
+
+部署完成后，在 Railway 控制台获取生成的域名，MCP 端点为：
+
+```text
+https://<你的-railway-域名>/mcp
+```
+
+#### 方式二：在线试用（公共节点）
+
+无需部署，可直接连接以下公共节点体验：
+
+```text
+https://alibabacloud-devops-mcp-server.up.railway.app/mcp
+```
+
+> 仅建议用于快速体验。公共节点不会存储或记录 Access Token，但日常使用或企业环境请务必通过方式一或方式三自行部署；节点在闲置休眠后，首次请求可能需要数秒唤醒。
+
+#### 方式三：本地运行
+
+需要安装 [Rust](https://www.rust-lang.org/)（1.100.1+）：
 
 ```bash
-git clone [https://github.com/driftcell/alibabacloud-devops-mcp-server.git](https://github.com/driftcell/alibabacloud-devops-mcp-server.git)
+git clone https://github.com/driftcell/alibabacloud-devops-mcp-server.git
 cd alibabacloud-devops-mcp-server
 cargo run --release
 ```
 
-服务默认通过 Streamable HTTP 监听 `http://localhost:3000/mcp`。
+服务默认监听：
+
+```text
+http://localhost:3000/mcp
+```
 
 ### 2. 准备 Access Token
 
-前往云效个人中心生成 Personal Access Token，具体权限要求见[官方仓库说明](https://github.com/aliyun/alibabacloud-devops-mcp-server)。
+前往云效个人中心申请 Personal Access Token。申请步骤与所需权限请参考[官方仓库说明](https://github.com/aliyun/alibabacloud-devops-mcp-server)。
 
 ### 3. 接入 MCP 客户端
 
-将以下配置添加到支持 Streamable HTTP 的 MCP 客户端中，并替换 `<YOUR_ACCESS_TOKEN>`：
+将以下配置添加到支持 Streamable HTTP 的 MCP 客户端中，替换为你的服务地址和 Access Token：
 
 ```json
 {
   "mcpServers": {
     "yunxiao": {
-      "url": "http://localhost:3000/mcp",
+      "url": "https://alibabacloud-devops-mcp-server.up.railway.app/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_ACCESS_TOKEN>"
       }
@@ -56,10 +86,12 @@ cargo run --release
 }
 ```
 
-**云效 Region 版**请将 `url` 改为（将 `<organization>` 替换为你的组织 ID）：
+如果使用自部署或本地实例，请将 `url` 改为对应的 `https://<你的-railway-域名>/mcp` 或 `http://localhost:3000/mcp`。
+
+**云效 Region 版**请在 `/mcp` 前加上组织标识：
 
 ```text
-http://localhost:3000/<organization>/mcp
+https://<你的服务域名>/<organization>/mcp
 ```
 
 ## 致谢
