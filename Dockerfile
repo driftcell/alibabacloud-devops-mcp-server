@@ -9,9 +9,9 @@ RUN apt-get update \
 
 COPY . .
 
-RUN --mount=type=cache,target=/app/target/ \
-    --mount=type=cache,target=/var/cache/cargo \
-    CARGO_HOME=/var/cache/cargo cargo build --release --locked \
+# NOTE: Railway requires cache mount IDs to include its service ID. Cache mounts
+# are omitted here to keep this Dockerfile portable across different builders.
+RUN cargo build --release --locked \
     && cp target/release/yunxiao-mcp-server /app/yunxiao-mcp-server
 
 FROM debian:trixie-slim AS runtime
