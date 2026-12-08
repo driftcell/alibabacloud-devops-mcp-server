@@ -8,10 +8,14 @@ use rmcp::{
 };
 use serde::Serialize;
 use yunxiao_client::ApiContext;
+use yunxiao_execute::{ExecuteArgs, ExecuteOutput, JavaScriptExecutor};
+use yunxiao_search::SearchIndex;
 use yunxiao_tools::{
     AboutMe, EffortMonthly, EffortMonthlyArgs, EffortTools, PlatformTools, ProjectOverview,
     ProjectOverviewArgs, ProjectTools, RenderMarkdown, TaskDetail, TaskGetArgs, TaskTools,
+    UpstreamSearchArgs, UpstreamSearchMatch, UpstreamSearchResults,
 };
+use yunxiao_upstream::{ToolMeta, UpstreamService};
 
 #[derive(Clone)]
 pub struct YunxiaoServer {
@@ -19,6 +23,9 @@ pub struct YunxiaoServer {
     project: ProjectTools,
     task: TaskTools,
     effort: EffortTools,
+    upstream: UpstreamService,
+    search: SearchIndex,
+    executor: JavaScriptExecutor,
 }
 
 #[tool_router]
@@ -28,8 +35,106 @@ impl YunxiaoServer {
         project: ProjectTools,
         task: TaskTools,
         effort: EffortTools,
+        upstream: UpstreamService,
+        search: SearchIndex,
+        executor: JavaScriptExecutor,
     ) -> Self {
-        Self { platform, project, task, effort }
+        Self { platform, project, task, effort, upstream, search, executor }
+    }
+
+    /// Search upstream Yunxiao MCP tools by name and description using BM25.
+    ///
+    /// Exact `name` lookup returns a TypeScript declaration by default. For BM25 queries, set
+    /// `includeDeclarations` to true to include declarations for the returned tools.
+    #[tool(
+        name = "search",
+        title = "Search upstream tools",
+        output_schema = schema_for_output::<UpstreamSearchResults>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn search_tools(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<UpstreamSearchArgs>,
+    ) -> CallToolResult {
+        let result = async {
+            let context = api_context(&context)?;
+            let catalog =
+                self.upstream.catalog(&context).await.map_err(|error| error.to_string())?;
+            let exact = args.name.is_some();
+            let include_declarations = args.include_declarations.unwrap_or(exact);
+            let mut matches = Vec::new();
+            if let Some(name) = args.name {
+                if let Some(tool) = self
+                    .search
+                    .exact(catalog.clone(), &name)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    let declaration = optional_declaration(&tool, include_declarations);
+                    matches.push(UpstreamSearchMatch {
+                        name: tool.name,
+                        description: single_line(&tool.description),
+                        score: None,
+                        declaration,
+                    });
+                }
+            } else {
+                let query = args
+                    .query
+                    .filter(|query| !query.trim().is_empty())
+                    .ok_or_else(|| "query or name is required".to_owned())?;
+                let hits = self
+                    .search
+                    .search(catalog.clone(), &query, args.limit.unwrap_or(5))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                matches.extend(hits.into_iter().map(|hit| {
+                    let declaration = optional_declaration(&hit.tool, include_declarations);
+                    UpstreamSearchMatch {
+                        name: hit.tool.name,
+                        description: single_line(&hit.tool.description),
+                        score: Some(hit.score),
+                        declaration,
+                    }
+                }));
+            }
+            tool_result(&UpstreamSearchResults {
+                catalog_version: catalog.version.clone(),
+                total_tools: catalog.tools.len(),
+                matches,
+            })
+        }
+        .await;
+        into_call_result("search", result)
+    }
+
+    /// Execute JavaScript with access to every upstream Yunxiao MCP tool.
+    ///
+    /// Use `await tools.<name>(args)` and return a JSON-serializable value. All upstream tools,
+    /// including write operations, are available. Prefer returning only the fields you need.
+    #[tool(
+        name = "execute",
+        title = "Execute JavaScript",
+        output_schema = schema_for_output::<ExecuteOutput>(),
+        annotations(read_only_hint = false, destructive_hint = true, open_world_hint = true)
+    )]
+    async fn execute(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<ExecuteArgs>,
+    ) -> CallToolResult {
+        let result = async {
+            let context = api_context(&context)?;
+            let output = self
+                .executor
+                .execute(context, args.code)
+                .await
+                .map_err(|error| error.to_string())?;
+            tool_result(&output)
+        }
+        .await;
+        into_call_result("execute", result)
     }
 
     /// Return the current user and organization context.
@@ -130,6 +235,14 @@ impl YunxiaoServer {
         .await;
         into_call_result("effort.monthly", result)
     }
+}
+
+fn optional_declaration(tool: &ToolMeta, include: bool) -> Option<String> {
+    include.then(|| yunxiao_search::declaration_body(tool))
+}
+
+fn single_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn api_context(context: &RequestContext<RoleServer>) -> Result<ApiContext, String> {

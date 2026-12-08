@@ -61,6 +61,15 @@ impl ApiSite {
     pub fn is_central(&self) -> bool {
         matches!(self, Self::Central)
     }
+
+    pub fn mcp_url(&self) -> Cow<'_, str> {
+        match self {
+            Self::Central => Cow::Borrowed("https://openapi-rdc.aliyuncs.com/ai/mcp"),
+            Self::Region { organization } => {
+                Cow::Owned(format!("https://{organization}.devops.aliyuncs.com/ai/mcp"))
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -78,6 +87,10 @@ impl ApiContext {
 
     pub fn site(&self) -> &ApiSite {
         &self.site
+    }
+
+    pub fn authorization(&self) -> &HeaderValue {
+        &self.authorization
     }
 }
 

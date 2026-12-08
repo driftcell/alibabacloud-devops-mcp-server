@@ -5,6 +5,7 @@ mod media;
 mod platform;
 mod project;
 mod task;
+mod upstream;
 
 pub use effort::{
     EffortDay, EffortError, EffortMonthly, EffortMonthlyArgs, EffortRecordView, EffortTools,
@@ -21,3 +22,4 @@ pub use task::{
     AttachmentView, CommentView, RelatedTask, TaskDetail, TaskError, TaskGetArgs, TaskRelations,
     TaskSummary, TaskTools,
 };
+pub use upstream::{UpstreamSearchArgs, UpstreamSearchMatch, UpstreamSearchResults};
