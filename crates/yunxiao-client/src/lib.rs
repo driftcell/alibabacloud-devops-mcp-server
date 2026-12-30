@@ -1,5 +1,4 @@
 mod effort;
-mod oss;
 mod platform;
 mod project;
 mod workitem;
@@ -13,7 +12,6 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub use effort::EffortRecord;
-pub use oss::{OssClient, OssError, OssImage};
 pub use platform::{Organization, PlatformUser};
 pub use project::{Project, ProjectCreator, ProjectPage, ProjectStatus, WorkItemCountScope};
 pub use workitem::{

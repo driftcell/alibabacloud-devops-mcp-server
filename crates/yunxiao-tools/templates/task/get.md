@@ -36,9 +36,7 @@ No comments.
 No attachments.
 {%- else -%}
 {%- for attachment in detail.attachments %}
-- {% if mcp && attachment.media.is_image -%}
-    {{ attachment.media.marker }}
-  {%- else if let Some(url) = attachment.media.url -%}
+- {% if let Some(url) = attachment.media.url -%}
     {%- if attachment.media.is_image %}![{{ attachment.media.alt }}]({{ url }}){% else %}[{{ attachment.media.alt }}]({{ url }}){% endif -%}
   {%- else -%}
     {{ attachment.media.alt }} (URL unavailable)

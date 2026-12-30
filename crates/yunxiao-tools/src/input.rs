@@ -46,13 +46,3 @@ impl ResponseFormat {
         matches!(self, Self::Detailed)
     }
 }
-
-#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageMode {
-    /// Embed pre-signed OSS URLs in Markdown without downloading image bytes.
-    #[default]
-    Url,
-    /// Download image bytes and return native MCP image content blocks.
-    Mcp,
-}

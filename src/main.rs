@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
     let client = YunxiaoClient::new()?;
     let platform = PlatformTools::new(client.clone());
     let project = ProjectTools::new(client.clone());
-    let task = TaskTools::new(client.clone())?;
+    let task = TaskTools::new(client.clone());
     let effort = EffortTools::new(client);
     let upstream = UpstreamService::new()?;
     let server = YunxiaoServer::new(platform, project, task, effort, upstream)?;

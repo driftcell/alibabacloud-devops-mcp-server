@@ -2,9 +2,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
-use yunxiao_client::{OssImage, WorkItemFile};
-
-use crate::ImageMode;
+use yunxiao_client::WorkItemFile;
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -25,11 +23,6 @@ pub struct MediaItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub is_image: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_block_index: Option<usize>,
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub downloaded: Option<OssImage>,
 }
 
 impl MediaItem {
@@ -51,8 +44,6 @@ impl MediaItem {
             mime_type: None,
             url,
             is_image: true,
-            content_block_index: None,
-            downloaded: None,
         }
     }
 
@@ -85,8 +76,6 @@ impl MediaItem {
             mime_type: mime_type.clone(),
             url,
             is_image: mime_type.is_some(),
-            content_block_index: None,
-            downloaded: None,
         }
     }
 }
@@ -198,12 +187,9 @@ impl RichTextRenderer<'_> {
     }
 }
 
-pub fn finalize_text(text: &str, media: &[MediaItem], mode: ImageMode) -> Result<String, String> {
+pub fn finalize_text(text: &str, media: &[MediaItem]) -> Result<String, String> {
     let mut rendered = text.to_owned();
     for item in media {
-        if mode == ImageMode::Mcp {
-            continue;
-        }
         let url = item
             .url
             .as_deref()
@@ -268,6 +254,25 @@ mod tests {
         let view = parse_rich_text(Some("line 1\nline 2"), Some("RICHTEXT"), "comment-1");
         assert_eq!(view.text, "line 1\nline 2");
         assert!(view.media.is_empty());
+    }
+
+    #[test]
+    fn finalize_text_embeds_oss_urls_for_all_images() {
+        let raw = r#"{
+            "jsonMLValue":["root",{},
+                ["p",{},"before"],
+                ["img",{"name":"image.png","src":"https://devops.aliyun.com/projex/api/workitem/file/url?fileIdentifier=0123456789abcdef01234567"}]
+            ]
+        }"#;
+        let mut view = parse_rich_text(Some(raw), Some("RICHTEXT"), "description");
+        assert_eq!(view.media.len(), 1);
+        view.media[0].url =
+            Some("https://example.oss-cn-hangzhou.aliyuncs.com/a.png?Signature=x".into());
+        let rendered = finalize_text(&view.text, &view.media).expect("rendered");
+        assert!(rendered.contains(
+            "![image.png](https://example.oss-cn-hangzhou.aliyuncs.com/a.png?Signature=x)"
+        ));
+        assert!(!rendered.contains("[[media:"));
     }
 
     #[test]

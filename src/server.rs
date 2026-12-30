@@ -3,7 +3,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     handler::server::{
@@ -270,7 +269,7 @@ fn project_router(project: ProjectTools) -> McpRouter<()> {
 fn task_router(task: TaskTools) -> McpRouter<()> {
     let tool = Tool::new(
         "get",
-        "Return a work item with its description, comments, attachments, and related resources. The `id` accepts an internal work item ID or a serial number such as HHPX-1779. Relations are included by default. Images use pre-signed OSS URLs unless `imageMode` is `mcp`, which downloads them and returns native MCP image content blocks.",
+        "Return a work item with its description, comments, attachments, and related resources. The `id` accepts an internal work item ID or a serial number such as HHPX-1779. Relations are included by default. Images and downloadable attachments are returned as pre-signed OSS URLs.",
         schema_for_input::<TaskGetArgs>().expect("valid task.get input schema"),
     )
     .with_title("Get work item")
@@ -290,9 +289,9 @@ fn task_router(task: TaskTools) -> McpRouter<()> {
                  request_context: RequestContext<RoleServer>| async move {
                     let result = async {
                         let context = api_context(&request_context)?;
-                        let mut detail =
+                        let detail =
                             task.get(&context, args).await.map_err(|error| error.to_string())?;
-                        task_result(&mut detail)
+                        tool_result(&detail)
                     }
                     .await;
                     into_call_result("task.get", result)
@@ -422,37 +421,6 @@ where
     Ok(result)
 }
 
-fn task_result(detail: &mut TaskDetail) -> Result<CallToolResult, String> {
-    let markdown =
-        detail.render_markdown().map_err(|error| format!("failed to render Markdown: {error}"))?;
-    let mut blocks = Vec::new();
-    let mut remaining = markdown.as_str();
-
-    for media in detail.media_mut().filter(|media| media.downloaded.is_some()) {
-        let marker = media.marker.clone();
-        let position =
-            remaining.find(&marker).ok_or_else(|| format!("missing media marker {marker}"))?;
-        let end = position + marker.len();
-        blocks.push(ContentBlock::text(&remaining[..end]));
-        let image =
-            media.downloaded.take().ok_or_else(|| format!("missing downloaded image {marker}"))?;
-        blocks.push(ContentBlock::image(BASE64.encode(image.bytes), image.mime_type));
-        media.content_block_index = Some(blocks.len() - 1);
-        remaining = &remaining[end..];
-    }
-
-    if blocks.is_empty() {
-        blocks.push(ContentBlock::text(markdown));
-    } else if !remaining.is_empty() {
-        blocks.push(ContentBlock::text(remaining));
-    }
-    let structured = serde_json::to_value(detail)
-        .map_err(|error| format!("failed to serialize structured content: {error}"))?;
-    let mut result = CallToolResult::success(blocks);
-    result.structured_content = Some(structured);
-    Ok(result)
-}
-
 fn into_call_result(tool_name: &str, result: Result<CallToolResult, String>) -> CallToolResult {
     result.unwrap_or_else(|message| {
         CallToolResult::error(vec![ContentBlock::text(format!("{tool_name} failed: {message}"))])
@@ -496,7 +464,7 @@ mod tests {
         (
             PlatformTools::new(client.clone()),
             ProjectTools::new(client.clone()),
-            TaskTools::new(client.clone()).expect("task tools"),
+            TaskTools::new(client.clone()),
             EffortTools::new(client),
             UpstreamService::new().expect("upstream"),
         )
