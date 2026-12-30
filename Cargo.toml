@@ -24,6 +24,7 @@ authors = ["driftcell <driftcell@icloud.com>"]
 [workspace.dependencies]
 anyhow = "1.0.105"
 askama = "0.16.1"
+asyncband = { version = "0.9.0", default-features = false, features = ["mutex", "rwlock", "semaphore"] }
 axum = "0.8.9"
 jiff = "1.1.1"
 futures = "0.3.34"
@@ -46,6 +47,7 @@ yunxiao-upstream = { path = "crates/yunxiao-upstream" }
 
 [dependencies]
 anyhow.workspace = true
+asyncband.workspace = true
 axum.workspace = true
 http.workspace = true
 rmcp.workspace = true

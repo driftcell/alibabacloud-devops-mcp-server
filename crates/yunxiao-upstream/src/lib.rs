@@ -4,27 +4,37 @@ use std::{
     time::{Duration, Instant},
 };
 
-use reqwest::{Client, StatusCode, redirect::Policy};
+use asyncband::rwlock::RwLock;
+use reqwest::{Client, StatusCode, header::HeaderMap, redirect::Policy};
 use rmcp::model::ToolAnnotations;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::RwLock;
-use yunxiao_client::ApiContext;
+use yunxiao_client::{ApiContext, PerUserRateLimiter, RequestGateConfig};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const CATALOG_TTL: Duration = Duration::from_secs(600);
 const MAX_CATALOG_PAGES: usize = 20;
+const MAX_RPC_ATTEMPTS: u8 = 3;
 
 #[derive(Clone)]
 pub struct UpstreamService {
     http: Client,
     catalogs: Arc<RwLock<HashMap<String, Arc<Catalog>>>>,
+    gate: PerUserRateLimiter,
 }
 
 impl UpstreamService {
     pub fn new() -> Result<Self, UpstreamError> {
+        Self::with_gate_config(RequestGateConfig {
+            max_concurrent: 8,
+            requests_per_second: 15.0,
+            burst: 10,
+        })
+    }
+
+    pub fn with_gate_config(gate_config: RequestGateConfig) -> Result<Self, UpstreamError> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
@@ -32,7 +42,11 @@ impl UpstreamService {
             .user_agent(concat!("yunxiao-mcp-server/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(UpstreamError::Build)?;
-        Ok(Self { http, catalogs: Arc::new(RwLock::new(HashMap::new())) })
+        Ok(Self {
+            http,
+            catalogs: Arc::new(RwLock::new(HashMap::new())),
+            gate: PerUserRateLimiter::new(gate_config),
+        })
     }
 
     pub async fn catalog(&self, context: &ApiContext) -> Result<Arc<Catalog>, UpstreamError> {
@@ -134,12 +148,14 @@ impl UpstreamService {
         context: &ApiContext,
         connection: &Connection,
     ) -> Result<(), UpstreamError> {
+        let permit = self.gate.acquire(context).await;
         let response = self
             .request(context, connection)
             .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .send()
             .await
             .map_err(UpstreamError::Request)?;
+        drop(permit);
         if !response.status().is_success() && response.status() != StatusCode::ACCEPTED {
             return Err(UpstreamError::Http(response.status()));
         }
@@ -153,27 +169,56 @@ impl UpstreamService {
         method: &str,
         params: Value,
     ) -> Result<Value, UpstreamError> {
-        let response = self
-            .request(context, connection)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": params,
-            }))
-            .send()
-            .await
-            .map_err(UpstreamError::Request)?;
-        if !response.status().is_success() {
-            return Err(UpstreamError::Http(response.status()));
-        }
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let body = response.text().await.map_err(UpstreamError::Request)?;
+        let mut attempt = 1_u8;
+        let (content_type, body) = loop {
+            let permit = self.gate.acquire(context).await;
+            let response = match self
+                .request(context, connection)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": params,
+                }))
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(source) => {
+                    drop(permit);
+                    if attempt < MAX_RPC_ATTEMPTS && (source.is_connect() || source.is_timeout()) {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(UpstreamError::Request(source));
+                }
+            };
+
+            let status = response.status();
+            if attempt < MAX_RPC_ATTEMPTS
+                && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            {
+                let headers = response.headers().clone();
+                drop(response);
+                drop(permit);
+                tokio::time::sleep(retry_delay(attempt, Some(&headers))).await;
+                attempt += 1;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(UpstreamError::Http(status));
+            }
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let body = response.text().await.map_err(UpstreamError::Request)?;
+            drop(permit);
+            break (content_type, body);
+        };
         let value = if content_type.contains("text/event-stream") {
             parse_sse(&body)?
         } else {
@@ -286,6 +331,17 @@ fn hex(bytes: Vec<u8>) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn retry_delay(attempt: u8, headers: Option<&HeaderMap>) -> Duration {
+    if let Some(seconds) = headers
+        .and_then(|headers| headers.get("retry-after"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(seconds).min(Duration::from_secs(2));
+    }
+    Duration::from_millis(100 * 2_u64.pow(u32::from(attempt.saturating_sub(1))))
+}
+
 fn parse_sse(body: &str) -> Result<Value, UpstreamError> {
     let mut last = None;
     for line in body.lines().filter(|line| line.starts_with("data:")) {
@@ -331,6 +387,8 @@ fn tool_text(result: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use reqwest::header::HeaderValue;
+
     use super::*;
 
     #[test]
@@ -349,5 +407,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value["result"]["ok"], true);
+    }
+
+    #[test]
+    fn retry_delay_honors_retry_after_with_cap_and_backs_off() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("5"));
+        assert_eq!(retry_delay(1, Some(&headers)), Duration::from_secs(2));
+        assert_eq!(retry_delay(1, None), Duration::from_millis(100));
+        assert_eq!(retry_delay(2, None), Duration::from_millis(200));
     }
 }

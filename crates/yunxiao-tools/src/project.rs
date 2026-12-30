@@ -5,11 +5,11 @@ use std::{
 };
 
 use askama::Template;
+use asyncband::rwlock::RwLock;
 use futures::{StreamExt, TryStreamExt, stream};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::RwLock;
 use yunxiao_client::{ApiContext, ApiSite, ClientError, WorkItemCountScope, YunxiaoClient};
 
 use crate::{Pagination, RenderMarkdown, ResponseFormat, UserSummary};

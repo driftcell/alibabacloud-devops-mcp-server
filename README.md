@@ -66,6 +66,14 @@ cargo run --release
 http://localhost:3000/mcp
 ```
 
+服务内置基于 [asyncband](https://github.com/apache/asyncband) 的按用户限流：以 Bearer Token（哈希后）和站点为维度隔离令牌桶与并发信号量，不同用户互不争抢额度（OpenAPI 与上游 MCP 请求分别限流，重试期间不占用并发许可）。可通过环境变量调整每个用户的 OpenAPI 限流额度：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `YUNXIAO_MAX_CONCURRENT_REQUESTS` | `6` | 云效 OpenAPI 最大并发 HTTP 请求数 |
+| `YUNXIAO_MAX_QPS` | `10` | 云效 OpenAPI 每秒请求速率上限 |
+| `YUNXIAO_RATE_BURST` | `10` | 令牌桶突发容量 |
+
 ### 2. 准备 Access Token
 
 前往云效个人中心申请 Personal Access Token。申请步骤与所需权限请参考[官方仓库说明](https://github.com/aliyun/alibabacloud-devops-mcp-server)。
