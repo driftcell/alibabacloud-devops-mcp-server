@@ -18,6 +18,8 @@ pub use project::{
     ProjectTools, StatusSummary,
 };
 pub use task::{
-    AttachmentView, CommentView, RelatedTask, TaskDetail, TaskError, TaskGetArgs, TaskRelations,
-    TaskSummary, TaskTools,
+    AddTaskCommentArgs, AddTaskCommentResult, AttachmentView, CommentFormat, CommentView,
+    RelatedTask, StatusOptionView, TaskDetail, TaskError, TaskGetArgs, TaskRelations,
+    TaskStatusOptions, TaskStatusOptionsArgs, TaskSummary, TaskTools, UpdateTaskStatusArgs,
+    UpdateTaskStatusResult, WrittenFieldView,
 };

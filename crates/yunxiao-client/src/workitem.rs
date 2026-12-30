@@ -191,7 +191,116 @@ pub struct WorkItemTestcaseRelation {
     pub relation_record_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkItemWorkflowStatus {
+    #[serde(deserialize_with = "string_or_number")]
+    pub id: String,
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub name_en: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkItemWorkflow {
+    pub default_status_id: Option<String>,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub statuses: Vec<WorkItemWorkflowStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkItemFieldOption {
+    pub id: Option<Value>,
+    pub value: Option<Value>,
+    pub display_value: Option<String>,
+    pub value_en: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkItemFieldConfig {
+    #[serde(deserialize_with = "string_or_number")]
+    pub id: String,
+    pub name: Option<String>,
+    pub format: Option<String>,
+    #[serde(rename = "type")]
+    pub field_type: Option<String>,
+    #[serde(default)]
+    pub options: Vec<WorkItemFieldOption>,
+    pub required: Option<bool>,
+    pub show_when_create: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedWorkItemComment {
+    pub id: String,
+}
+
 impl YunxiaoClient {
+    pub async fn get_workitem_workflow(
+        &self,
+        context: &ApiContext,
+        organization_id: Option<&str>,
+        project_id: &str,
+        workitem_type_id: &str,
+    ) -> Result<WorkItemWorkflow, ClientError> {
+        validate_path_id(project_id)?;
+        validate_path_id(workitem_type_id)?;
+        let path = projex_path(
+            context,
+            organization_id,
+            &format!("/projects/{project_id}/workitemTypes/{workitem_type_id}/workflows"),
+        )?;
+        self.get(context, &path).await.map(|(workflow, _)| workflow)
+    }
+
+    pub async fn list_workitem_type_fields(
+        &self,
+        context: &ApiContext,
+        organization_id: Option<&str>,
+        project_id: &str,
+        workitem_type_id: &str,
+    ) -> Result<Vec<WorkItemFieldConfig>, ClientError> {
+        validate_path_id(project_id)?;
+        validate_path_id(workitem_type_id)?;
+        let path = projex_path(
+            context,
+            organization_id,
+            &format!("/projects/{project_id}/workitemTypes/{workitem_type_id}/fields"),
+        )?;
+        self.get(context, &path).await.map(|(fields, _)| fields)
+    }
+
+    pub async fn update_workitem_fields(
+        &self,
+        context: &ApiContext,
+        organization_id: Option<&str>,
+        id: &str,
+        fields: &Value,
+    ) -> Result<(), ClientError> {
+        let path = workitem_path(context, organization_id, id, "")?;
+        self.put_raw(context, &path, fields).await
+    }
+
+    pub async fn create_workitem_comment(
+        &self,
+        context: &ApiContext,
+        organization_id: Option<&str>,
+        id: &str,
+        body: &Value,
+    ) -> Result<CreatedWorkItemComment, ClientError> {
+        let path = workitem_path(context, organization_id, id, "/comments")?;
+        let value = self.post_value(context, &path, body).await?;
+        let object = value.get("result").filter(|result| result.is_object()).unwrap_or(&value);
+        let id = object.get("id").and_then(json_id_string).ok_or_else(|| {
+            ClientError::InvalidResponse("create comment response is missing id".into())
+        })?;
+        Ok(CreatedWorkItemComment { id })
+    }
+
     pub async fn get_workitem(
         &self,
         context: &ApiContext,
@@ -315,6 +424,14 @@ where
     })
 }
 
+fn json_id_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +449,35 @@ mod tests {
         assert!(validate_path_id("HHPX-1779").is_ok());
         assert!(validate_path_id("../user").is_err());
         assert!(validate_path_id("").is_err());
+    }
+
+    #[test]
+    fn workflow_and_field_configs_deserialize_real_shapes() {
+        let wf: WorkItemWorkflow = serde_json::from_value(serde_json::json!({
+            "defaultStatusId": "72102e737c5d0800d9bd5d74ea",
+            "id": "be25d2adb0f945aae8dcc8ba38",
+            "name": "缺陷的默认工作流",
+            "statuses": [
+                {"id": "72102e737c5d0800d9bd5d74ea", "name": "产品bug", "displayName": "产品bug", "nameEn": ""},
+                {"id": 141230, "name": "已取消", "displayName": "已取消", "nameEn": "Canceled"}
+            ]
+        })).unwrap();
+        assert_eq!(wf.statuses.len(), 2);
+        assert_eq!(wf.statuses[1].id, "141230");
+
+        let fields: Vec<WorkItemFieldConfig> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "c0fb253be4b31d2596afc001bb", "name": "问题原因", "format": "text",
+                "type": "CustomField", "options": [], "required": false, "showWhenCreate": true
+            },
+            {
+                "id": "6cca899b2bb52c17cda170efee", "name": "不修复理由", "format": "list",
+                "type": "SystemCustomField",
+                "options": [{"displayValue": "无法重现", "id": "无法重现", "value": "无法重现"}]
+            }
+        ]))
+        .unwrap();
+        assert_eq!(fields[0].format.as_deref(), Some("text"));
+        assert_eq!(fields[1].options[0].value, Some(serde_json::json!("无法重现")));
     }
 }

@@ -17,10 +17,11 @@ pub use platform::{Organization, PlatformUser};
 pub use project::{Project, ProjectCreator, ProjectPage, ProjectStatus, WorkItemCountScope};
 pub use rate_limit::{PerUserRateLimiter, RequestGateConfig, RequestGateGuard};
 pub use workitem::{
-    ExternalRelationCategory, WorkItem, WorkItemAttachment, WorkItemComment, WorkItemCreator,
-    WorkItemCustomField, WorkItemExternalRelation, WorkItemFieldValue, WorkItemFile, WorkItemLabel,
+    CreatedWorkItemComment, ExternalRelationCategory, WorkItem, WorkItemAttachment,
+    WorkItemComment, WorkItemCreator, WorkItemCustomField, WorkItemExternalRelation,
+    WorkItemFieldConfig, WorkItemFieldOption, WorkItemFieldValue, WorkItemFile, WorkItemLabel,
     WorkItemNamedItem, WorkItemRelation, WorkItemRelationType, WorkItemStatus,
-    WorkItemTestcaseRelation, WorkItemUser,
+    WorkItemTestcaseRelation, WorkItemUser, WorkItemWorkflow, WorkItemWorkflowStatus,
 };
 
 const CENTRAL_BASE_URL: &str = "https://openapi-rdc.aliyuncs.com";
@@ -144,6 +145,8 @@ pub enum ClientError {
     InvalidHeader { path: String, name: &'static str },
     #[error("organization listing is only available in the central edition")]
     OrganizationsUnsupported,
+    #[error("unexpected upstream response: {0}")]
+    InvalidResponse(String),
 }
 
 #[derive(Clone)]
@@ -172,7 +175,7 @@ impl YunxiaoClient {
     where
         T: DeserializeOwned,
     {
-        self.send(context, Method::GET, path, None).await
+        self.send(context, Method::GET, path, None, RequestKind::ReadOnly).await
     }
 
     async fn post_read_only<T>(
@@ -184,7 +187,34 @@ impl YunxiaoClient {
     where
         T: DeserializeOwned,
     {
-        self.send(context, Method::POST, path, Some(body)).await
+        self.send(context, Method::POST, path, Some(body), RequestKind::ReadOnly).await
+    }
+
+    pub(crate) async fn put_raw(
+        &self,
+        context: &ApiContext,
+        path: &str,
+        body: &Value,
+    ) -> Result<(), ClientError> {
+        self.send_bytes(context, Method::PUT, path, Some(body), RequestKind::IdempotentWrite)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn post_value(
+        &self,
+        context: &ApiContext,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        let (bytes, _) = self
+            .send_bytes(context, Method::POST, path, Some(body), RequestKind::NonIdempotentWrite)
+            .await?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|source| ClientError::Decode { path: path.to_owned(), source })
     }
 
     async fn send<T>(
@@ -193,10 +223,25 @@ impl YunxiaoClient {
         method: Method,
         path: &str,
         body: Option<&Value>,
+        kind: RequestKind,
     ) -> Result<(T, HeaderMap), ClientError>
     where
         T: DeserializeOwned,
     {
+        let (bytes, headers) = self.send_bytes(context, method, path, body, kind).await?;
+        serde_json::from_slice::<T>(&bytes)
+            .map(|data| (data, headers))
+            .map_err(|source| ClientError::Decode { path: path.to_owned(), source })
+    }
+
+    async fn send_bytes(
+        &self,
+        context: &ApiContext,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        kind: RequestKind,
+    ) -> Result<(Vec<u8>, HeaderMap), ClientError> {
         let url = format!("{}{path}", context.site.base_url());
         let mut attempt = 1_u8;
 
@@ -206,6 +251,9 @@ impl YunxiaoClient {
                 .http
                 .request(method.clone(), &url)
                 .header(AUTHORIZATION, context.authorization.clone());
+            if let Some(raw_token) = raw_bearer_token(&context.authorization) {
+                request = request.header("x-yunxiao-token", raw_token);
+            }
             if let Some(body) = body {
                 request = request.json(body);
             }
@@ -214,7 +262,10 @@ impl YunxiaoClient {
                 Ok(response) => response,
                 Err(source) => {
                     drop(permit);
-                    if attempt < MAX_ATTEMPTS && retryable_error(&source) {
+                    if kind != RequestKind::NonIdempotentWrite
+                        && attempt < MAX_ATTEMPTS
+                        && retryable_error(&source)
+                    {
                         tokio::time::sleep(retry_delay(attempt, None)).await;
                         attempt += 1;
                         continue;
@@ -225,7 +276,11 @@ impl YunxiaoClient {
 
             let status = response.status();
             let headers = response.headers().clone();
-            if attempt < MAX_ATTEMPTS && retryable_status(status) {
+            let retry_status = match kind {
+                RequestKind::ReadOnly | RequestKind::IdempotentWrite => retryable_status(status),
+                RequestKind::NonIdempotentWrite => status == StatusCode::TOO_MANY_REQUESTS,
+            };
+            if attempt < MAX_ATTEMPTS && retry_status {
                 drop(response);
                 drop(permit);
                 tokio::time::sleep(retry_delay(attempt, Some(&headers))).await;
@@ -247,7 +302,9 @@ impl YunxiaoClient {
             let bytes = match response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(source)
-                    if attempt < MAX_ATTEMPTS && (source.is_timeout() || source.is_body()) =>
+                    if kind != RequestKind::NonIdempotentWrite
+                        && attempt < MAX_ATTEMPTS
+                        && (source.is_timeout() || source.is_body()) =>
                 {
                     drop(permit);
                     tokio::time::sleep(retry_delay(attempt, None)).await;
@@ -257,19 +314,23 @@ impl YunxiaoClient {
                 Err(source) => return Err(ClientError::Request { path: path.to_owned(), source }),
             };
             drop(permit);
-
-            match serde_json::from_slice::<T>(&bytes) {
-                Ok(data) => return Ok((data, headers)),
-                Err(_) if attempt < MAX_ATTEMPTS => {
-                    tokio::time::sleep(retry_delay(attempt, None)).await;
-                    attempt += 1;
-                }
-                Err(source) => {
-                    return Err(ClientError::Decode { path: path.to_owned(), source });
-                }
-            }
+            return Ok((bytes.to_vec(), headers));
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    ReadOnly,
+    IdempotentWrite,
+    NonIdempotentWrite,
+}
+
+fn raw_bearer_token(header: &HeaderValue) -> Option<String> {
+    let value = header.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
+        .then(|| token.trim().to_owned())
 }
 
 fn retryable_error(error: &reqwest::Error) -> bool {
@@ -410,5 +471,13 @@ mod tests {
         headers.insert("retry-after", HeaderValue::from_static("30"));
         assert_eq!(retry_delay(1, Some(&headers)), Duration::from_secs(2));
         assert_eq!(retry_delay(2, None), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn raw_bearer_token_strips_scheme_prefix() {
+        let header = HeaderValue::from_static("Bearer pt-test_token.123");
+        assert_eq!(raw_bearer_token(&header).as_deref(), Some("pt-test_token.123"));
+        let basic = HeaderValue::from_static("Basic abc");
+        assert_eq!(raw_bearer_token(&basic), None);
     }
 }
