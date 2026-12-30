@@ -12,8 +12,6 @@ use rmcp::transport::{
 use server::YunxiaoServer;
 use tokio::net::TcpListener;
 use yunxiao_client::YunxiaoClient;
-use yunxiao_execute::JavaScriptExecutor;
-use yunxiao_search::SearchIndex;
 use yunxiao_tools::{EffortTools, PlatformTools, ProjectTools, TaskTools};
 use yunxiao_upstream::UpstreamService;
 
@@ -31,23 +29,12 @@ async fn main() -> Result<()> {
     let task = TaskTools::new(client.clone())?;
     let effort = EffortTools::new(client);
     let upstream = UpstreamService::new()?;
-    let search = SearchIndex::default();
-    let executor = JavaScriptExecutor::new(upstream.clone());
+    let server = YunxiaoServer::new(platform, project, task, effort, upstream)?;
     let service = StreamableHttpService::new(
-        move || {
-            Ok::<_, std::io::Error>(YunxiaoServer::new(
-                platform.clone(),
-                project.clone(),
-                task.clone(),
-                effort.clone(),
-                upstream.clone(),
-                search.clone(),
-                executor.clone(),
-            ))
-        },
+        move || Ok::<_, std::io::Error>(server.clone()),
         Arc::new(NeverSessionManager::default()),
         {
-            let mut config = StreamableHttpServerConfig::default();
+            let mut config = StreamableHttpServerConfig::default().disable_allowed_hosts();
             config.legacy_session_mode = false;
             config.json_response = true;
             config
