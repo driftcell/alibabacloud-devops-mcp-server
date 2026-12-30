@@ -17,13 +17,22 @@ use serde::Serialize;
 use serde_json::Value;
 use yunxiao_client::ApiContext;
 use yunxiao_tools::{
-    AboutMe, EffortMonthly, EffortMonthlyArgs, EffortTools, PlatformTools, ProjectOverview,
-    ProjectOverviewArgs, ProjectTools, RenderMarkdown, TaskDetail, TaskGetArgs, TaskTools,
+    AboutMe, AddTaskCommentArgs, AddTaskCommentResult, EffortMonthly, EffortMonthlyArgs,
+    EffortTools, PlatformTools, ProjectOverview, ProjectOverviewArgs, ProjectTools, RenderMarkdown,
+    TaskDetail, TaskGetArgs, TaskStatusOptions, TaskStatusOptionsArgs, TaskTools,
+    UpdateTaskStatusArgs, UpdateTaskStatusResult,
 };
 use yunxiao_upstream::{Catalog, ToolMeta, UpstreamService};
 
-const LOCAL_TOOL_NAMES: [&str; 4] =
-    ["platform.about_me", "project.overview", "task.get", "effort.monthly"];
+const LOCAL_TOOL_NAMES: [&str; 7] = [
+    "platform.about_me",
+    "project.overview",
+    "task.get",
+    "task.status_options",
+    "task.update_status",
+    "task.add_comment",
+    "effort.monthly",
+];
 const META_TOOL_NAMES: [&str; 2] = ["search_tools", "execute_code"];
 
 #[derive(Clone)]
@@ -260,10 +269,15 @@ async fn project_overview(
 
 fn task_router(task: TaskTools) -> McpRouter<()> {
     McpRouter::<TaskTools>::new()
-        .summary("Work item details, comments, and relations")
-        .description("Fetch a work item with comments, attachments, and relations via `task.get`.")
+        .summary("Work item details, status transitions, and comments")
+        .description(
+            "Fetch a work item via `task.get`, inspect valid statuses via `task.status_options`, transition status and fill problem cause via `task.update_status`, and comment via `task.add_comment`.",
+        )
         .exposure(Exposure::DIRECT)
         .tool(tool!(task_get))
+        .tool(tool!(task_status_options))
+        .tool(tool!(task_update_status))
+        .tool(tool!(task_add_comment))
         .with_state::<()>(task)
 }
 
@@ -288,6 +302,87 @@ async fn task_get(
     }
     .await;
     into_call_result("task.get", result)
+}
+
+/// List all workflow statuses configured for a work item, marking the current status and the
+/// workflow default. Useful before calling `task.update_status` when valid targets are unknown.
+/// Note: statuses are the full workflow set; actual transitions remain subject to Yunxiao workflow rules.
+#[tool_fn(
+    name = "status_options",
+    title = "Work item status options",
+    output = TaskStatusOptions,
+    annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = true)
+)]
+async fn task_status_options(
+    task: &TaskTools,
+    Parameters(args): Parameters<TaskStatusOptionsArgs>,
+    request_context: RequestContext<RoleServer>,
+) -> CallToolResult {
+    let result = async {
+        let context = api_context(&request_context)?;
+        let options =
+            task.status_options(&context, args).await.map_err(|error| error.to_string())?;
+        tool_result(&options)
+    }
+    .await;
+    into_call_result("task.status_options", result)
+}
+
+/// Update a work item's status and optionally its custom fields in a single update.
+/// `status` accepts a workflow status name such as "产品测试" or a status ID. `problemCause` fills the
+/// persistent text field "问题原因" in the same PUT. `extra` accepts other custom fields keyed by field
+/// ID or exact field name (list values may be option display names). Returns the re-read current status
+/// and written field values. If validation or workflow rules reject the request, candidate statuses are returned on status errors.
+#[tool_fn(
+    name = "update_status",
+    title = "Update work item status",
+    output = UpdateTaskStatusResult,
+    annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    )
+)]
+async fn task_update_status(
+    task: &TaskTools,
+    Parameters(args): Parameters<UpdateTaskStatusArgs>,
+    request_context: RequestContext<RoleServer>,
+) -> CallToolResult {
+    let result = async {
+        let context = api_context(&request_context)?;
+        let result = task.update_status(&context, args).await.map_err(|error| error.to_string())?;
+        tool_result(&result)
+    }
+    .await;
+    into_call_result("task.update_status", result)
+}
+
+/// Add a comment to a work item. Defaults to MARKDOWN format. Supports replying to an existing comment
+/// via `parentId`. Because creating a comment is not idempotent, ambiguous timeouts are not auto-retried.
+#[tool_fn(
+    name = "add_comment",
+    title = "Add work item comment",
+    output = AddTaskCommentResult,
+    annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    )
+)]
+async fn task_add_comment(
+    task: &TaskTools,
+    Parameters(args): Parameters<AddTaskCommentArgs>,
+    request_context: RequestContext<RoleServer>,
+) -> CallToolResult {
+    let result = async {
+        let context = api_context(&request_context)?;
+        let result = task.add_comment(&context, args).await.map_err(|error| error.to_string())?;
+        tool_result(&result)
+    }
+    .await;
+    into_call_result("task.add_comment", result)
 }
 
 fn effort_router(effort: EffortTools) -> McpRouter<()> {
@@ -475,10 +570,11 @@ mod tests {
             let tool =
                 code_mode.get_tool(name).unwrap_or_else(|| panic!("missing local tool {name}"));
             assert!(tool.output_schema.is_some(), "missing output schema for {name}");
+            let expected_read_only = !matches!(name, "task.update_status" | "task.add_comment");
             assert_eq!(
                 tool.annotations.as_ref().and_then(|ann| ann.read_only_hint),
-                Some(true),
-                "missing read_only annotation for {name}"
+                Some(expected_read_only),
+                "unexpected read_only annotation for {name}"
             );
         }
         let task_tool = code_mode.get_tool("task.get").unwrap();

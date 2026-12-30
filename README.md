@@ -4,7 +4,7 @@
 
 官方云效 MCP Server 暴露了大量细粒度 API，直接接入既容易撑爆上下文窗口，又需要 Agent 反复多轮调用与拼接结果。本项目基于 [rmcp-router](https://github.com/driftcell/rmcp-router) 采用双层设计：
 
-- **高频语义工具（direct-only）**：将个人上下文、项目概览、任务详情、月度工时封装为独立分组的 `McpRouter`（`Exposure::DIRECT`），直接在 `tools/list` 暴露并调用，不进 Code Mode。
+- **高频语义工具（direct-only）**：将个人上下文、项目概览、任务详情、月度工时封装为独立分组的 `McpRouter`（`Exposure::DIRECT`），直接在 `tools/list` 暴露并调用，不进 Code Mode；其中写工具包含状态流转、自定义字段填写和评论。
 - **长尾按需编排（Code Mode）**：官方云效工具通过 `rmcp-router` 内置 Code Mode 的 `search_tools` 和 `execute_code` 按需检索并在沙箱中组合调用，避免全量工具定义污染上下文。
 
 ## 架构
@@ -18,6 +18,9 @@
 | `platform.about_me` | 获取当前用户与组织上下文 |
 | `project.overview` | 获取项目进展与个人工作项概览 |
 | `task.get` | 一次聚合工作项详情、评论、附件与关联关系 |
+| `task.status_options` | 查询工作项所属工作流的全部候选状态（标注当前/默认状态） |
+| `task.update_status` | 修改工作项状态（支持状态名称/ID），可同时填写 `问题原因` 与 `extra` 自定义字段并回读确认 |
+| `task.add_comment` | 发表评论（默认 Markdown，支持 `parentId` 回复评论） |
 | `effort.monthly` | 按月汇总个人登记工时 |
 | `search_tools` | 按关键词检索或按命名空间浏览官方云效 MCP 工具（BM25F + `.d.ts`） |
 | `execute_code` | 在沙箱中调用或组合编排官方云效 MCP 工具 |
