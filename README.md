@@ -4,8 +4,8 @@
 
 官方云效 MCP Server 暴露了大量细粒度 API，直接接入既容易撑爆上下文窗口，又需要 Agent 反复多轮调用与拼接结果。本项目基于 [rmcp-router](https://github.com/driftcell/rmcp-router) 采用双层设计：
 
-- **高频语义工具**：将个人上下文、项目概览、任务详情、月度工时封装为高密度工具，一次调用直接返回可读结果。
-- **长尾按需编排**：通过 `rmcp-router` 内置 Code Mode 的 `search_tools` 和 `execute_code` 按需检索并组合调用官方 MCP 工具，避免全量工具定义污染上下文。
+- **高频语义工具（direct-only）**：将个人上下文、项目概览、任务详情、月度工时封装为独立分组的 `McpRouter`（`Exposure::DIRECT`），直接在 `tools/list` 暴露并调用，不进 Code Mode。
+- **长尾按需编排（Code Mode）**：官方云效工具通过 `rmcp-router` 内置 Code Mode 的 `search_tools` 和 `execute_code` 按需检索并在沙箱中组合调用，避免全量工具定义污染上下文。
 
 ## 架构
 
@@ -20,7 +20,7 @@
 | `task.get` | 一次聚合工作项详情、评论、附件与关联关系 |
 | `effort.monthly` | 按月汇总个人登记工时 |
 | `search_tools` | 按关键词检索或按命名空间浏览官方云效 MCP 工具（BM25F + `.d.ts`） |
-| `execute_code` | 在沙箱中调用或组合编排本地语义工具与官方云效 MCP 工具 |
+| `execute_code` | 在沙箱中调用或组合编排官方云效 MCP 工具 |
 
 ## 快速开始
 

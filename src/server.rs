@@ -8,7 +8,6 @@ use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     handler::server::{
         common::schema_for_empty_input,
-        router::tool::ToolRoute,
         tool::{schema_for_input, schema_for_output},
         wrapper::Parameters,
     },
@@ -19,7 +18,7 @@ use rmcp::{
     service::RequestContext,
 };
 use rmcp_router::codemode::{CodeMode, CodeModeError, ExecutionConfig};
-use rmcp_router::{Exposure, McpRouter, RouterRoute};
+use rmcp_router::{Exposure, McpRouter, State, ToolSpec};
 use serde::Serialize;
 use serde_json::Value;
 use yunxiao_client::ApiContext;
@@ -131,54 +130,8 @@ fn build_code_mode(
     catalog: Option<&Catalog>,
 ) -> Result<CodeMode, CodeModeError> {
     let mut router = local_router(local);
-
     if let Some(catalog) = catalog {
-        for meta in &catalog.tools {
-            if !is_supported_route_name(&meta.name)
-                || LOCAL_TOOL_NAMES.contains(&meta.name.as_str())
-                || META_TOOL_NAMES.contains(&meta.name.as_str())
-            {
-                tracing::warn!(tool = %meta.name, "skipping upstream tool with unsupported or reserved name");
-                continue;
-            }
-
-            let tool = upstream_tool(meta);
-            let route_name = meta.name.clone();
-            let upstream_name = meta.name.clone();
-            let upstream = upstream.clone();
-            let route = ToolRoute::<()>::new(
-                tool,
-                move |arguments: JsonObject, request_context: RequestContext<RoleServer>| {
-                    let upstream = upstream.clone();
-                    let upstream_name = upstream_name.clone();
-                    async move {
-                        let api_context = match api_context(&request_context) {
-                            Ok(context) => context,
-                            Err(message) => {
-                                return CallToolResult::error(vec![ContentBlock::text(message)]);
-                            }
-                        };
-                        match upstream
-                            .call_tool(&api_context, &upstream_name, Value::Object(arguments))
-                            .await
-                        {
-                            Ok(value) => upstream_call_result(value),
-                            Err(error) => {
-                                CallToolResult::error(vec![ContentBlock::text(error.to_string())])
-                            }
-                        }
-                    }
-                },
-            );
-            router = router.route(
-                route_name,
-                RouterRoute {
-                    route,
-                    exposure: Some(Exposure::CODE_MODE_ONLY),
-                    search_keywords: Vec::new(),
-                },
-            );
-        }
+        router = router.merge(upstream_router(upstream, catalog));
     }
 
     router
@@ -188,26 +141,80 @@ fn build_code_mode(
         .try_build()
 }
 
-fn local_router(local: LocalTools) -> McpRouter<()> {
-    let LocalTools { platform, project, task, effort } = local;
-    let read_only = || ToolAnnotations::new().read_only(true).idempotent(true).open_world(true);
-    let mut router = McpRouter::new().server_info(Implementation::from_build_env()).instructions(
-        "面向 Agent 的云效个人工具集。高频语义工具可直接调用；更多官方云效 API 通过 \
-             `search_tools` 检索并用 `execute_code` 编排调用。",
-    );
+fn upstream_router(upstream: UpstreamService, catalog: &Catalog) -> McpRouter<()> {
+    let mut router = McpRouter::new();
+    for meta in &catalog.tools {
+        if !is_supported_route_name(&meta.name)
+            || LOCAL_TOOL_NAMES.contains(&meta.name.as_str())
+            || META_TOOL_NAMES.contains(&meta.name.as_str())
+        {
+            tracing::warn!(tool = %meta.name, "skipping upstream tool with unsupported or reserved name");
+            continue;
+        }
 
-    let about_route = ToolRoute::<()>::new(
-        Tool::new(
-            "platform.about_me",
-            "Return the current user and organization context. Central edition includes all joined organizations; Region edition includes only the user and last-used organization ID.",
-            schema_for_empty_input(),
+        let spec = ToolSpec::new(upstream_tool(meta)).with_exposure(Exposure::CODE_MODE_ONLY);
+        let route_name = meta.name.clone();
+        let upstream_name = meta.name.clone();
+        let upstream = upstream.clone();
+        router = router.route(
+            route_name,
+            (spec, move |arguments: JsonObject, request_context: RequestContext<RoleServer>| {
+                let upstream = upstream.clone();
+                let upstream_name = upstream_name.clone();
+                async move {
+                    let api_context = match api_context(&request_context) {
+                        Ok(context) => context,
+                        Err(message) => {
+                            return CallToolResult::error(vec![ContentBlock::text(message)]);
+                        }
+                    };
+                    match upstream
+                        .call_tool(&api_context, &upstream_name, Value::Object(arguments))
+                        .await
+                    {
+                        Ok(value) => upstream_call_result(value),
+                        Err(error) => {
+                            CallToolResult::error(vec![ContentBlock::text(error.to_string())])
+                        }
+                    }
+                }
+            }),
+        );
+    }
+    router
+}
+
+fn local_router(local: LocalTools) -> McpRouter<()> {
+    McpRouter::new()
+        .server_info(Implementation::from_build_env())
+        .instructions(
+            "面向 Agent 的云效个人工具集。高频语义工具按 `platform`、`project`、`task`、`effort` \
+             分组并可直接调用；更多官方云效 API 通过 `search_tools` 检索并用 `execute_code` 编排调用。",
         )
-        .with_title("About me")
-        .with_raw_output_schema(schema_for_output::<AboutMe>())
-        .with_annotations(read_only()),
-        move |request_context: RequestContext<RoleServer>| {
-            let platform = platform.clone();
-            async move {
+        .nest("platform", platform_router(local.platform))
+        .nest("project", project_router(local.project))
+        .nest("task", task_router(local.task))
+        .nest("effort", effort_router(local.effort))
+}
+
+fn platform_router(platform: PlatformTools) -> McpRouter<()> {
+    let tool = Tool::new(
+        "about_me",
+        "Return the current user and organization context. Central edition includes all joined organizations; Region edition includes only the user and last-used organization ID.",
+        schema_for_empty_input(),
+    )
+    .with_title("About me")
+    .with_raw_output_schema(schema_for_output::<AboutMe>())
+    .with_annotations(read_only_annotations());
+
+    McpRouter::<PlatformTools>::new()
+        .summary("Current user and organization context")
+        .description("Query the authenticated user's profile and organization membership via `platform.about_me`.")
+        .exposure(Exposure::DIRECT)
+        .route(
+            "about_me",
+            (tool, |State(platform): State<PlatformTools>,
+                    request_context: RequestContext<RoleServer>| async move {
                 let result = async {
                     let context = api_context(&request_context)?;
                     let about_me =
@@ -216,99 +223,124 @@ fn local_router(local: LocalTools) -> McpRouter<()> {
                 }
                 .await;
                 into_call_result("platform.about_me", result)
-            }
-        },
-    );
-    router = local_route(router, "platform.about_me", about_route);
-
-    let overview_route = ToolRoute::<()>::new(
-        Tool::new(
-            "project.overview",
-            "List Yunxiao projects with pagination. The default `concise` format returns only the project list. The `detailed` format also returns the total project count and per-project counts of non-archived work items assigned to or created by the current user. Detailed format is limited to 10 projects per page.",
-            schema_for_input::<ProjectOverviewArgs>().expect("valid project.overview input schema"),
+            }),
         )
-        .with_title("Project overview")
-        .with_raw_output_schema(schema_for_output::<ProjectOverview>())
-        .with_annotations(read_only()),
-        move |Parameters(args): Parameters<ProjectOverviewArgs>,
-              request_context: RequestContext<RoleServer>| {
-            let project = project.clone();
-            async move {
-                let result = async {
-                    let context = api_context(&request_context)?;
-                    let overview = project
-                        .overview(&context, args)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    tool_result(&overview)
-                }
-                .await;
-                into_call_result("project.overview", result)
-            }
-        },
-    );
-    router = local_route(router, "project.overview", overview_route);
-
-    let task_route = ToolRoute::<()>::new(
-        Tool::new(
-            "task.get",
-            "Return a work item with its description, comments, attachments, and related resources. The `id` accepts an internal work item ID or a serial number such as HHPX-1779. Relations are included by default. Images use pre-signed OSS URLs unless `imageMode` is `mcp`, which downloads them and returns native MCP image content blocks.",
-            schema_for_input::<TaskGetArgs>().expect("valid task.get input schema"),
-        )
-        .with_title("Get work item")
-        .with_raw_output_schema(schema_for_output::<TaskDetail>())
-        .with_annotations(read_only()),
-        move |Parameters(args): Parameters<TaskGetArgs>,
-              request_context: RequestContext<RoleServer>| {
-            let task = task.clone();
-            async move {
-                let result = async {
-                    let context = api_context(&request_context)?;
-                    let mut detail =
-                        task.get(&context, args).await.map_err(|error| error.to_string())?;
-                    task_result(&mut detail)
-                }
-                .await;
-                into_call_result("task.get", result)
-            }
-        },
-    );
-    router = local_route(router, "task.get", task_route);
-
-    let effort_route = ToolRoute::<()>::new(
-        Tool::new(
-            "effort.monthly",
-            "Return the current user's actual effort for a calendar month. The month uses Asia/Shanghai dates and defaults to the current month. The current month is reported through today; past months cover the full month. `concise` returns daily totals, while `detailed` also includes records with work item serial numbers and subjects.",
-            schema_for_input::<EffortMonthlyArgs>().expect("valid effort.monthly input schema"),
-        )
-        .with_title("Monthly effort")
-        .with_raw_output_schema(schema_for_output::<EffortMonthly>())
-        .with_annotations(read_only()),
-        move |Parameters(args): Parameters<EffortMonthlyArgs>,
-              request_context: RequestContext<RoleServer>| {
-            let effort = effort.clone();
-            async move {
-                let result = async {
-                    let context = api_context(&request_context)?;
-                    let report = effort
-                        .monthly(&context, args)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    tool_result(&report)
-                }
-                .await;
-                into_call_result("effort.monthly", result)
-            }
-        },
-    );
-    local_route(router, "effort.monthly", effort_route)
+        .with_state::<()>(platform)
 }
 
-fn local_route(router: McpRouter<()>, name: &str, route: ToolRoute<()>) -> McpRouter<()> {
-    router.route(
-        name,
-        RouterRoute { route, exposure: Some(Exposure::ALL), search_keywords: Vec::new() },
+fn project_router(project: ProjectTools) -> McpRouter<()> {
+    let tool = Tool::new(
+        "overview",
+        "List Yunxiao projects with pagination. The default `concise` format returns only the project list. The `detailed` format also returns the total project count and per-project counts of non-archived work items assigned to or created by the current user. Detailed format is limited to 10 projects per page.",
+        schema_for_input::<ProjectOverviewArgs>().expect("valid project.overview input schema"),
     )
+    .with_title("Project overview")
+    .with_raw_output_schema(schema_for_output::<ProjectOverview>())
+    .with_annotations(read_only_annotations());
+
+    McpRouter::<ProjectTools>::new()
+        .summary("Project overview and work item statistics")
+        .description(
+            "List Yunxiao projects and per-project work item counts via `project.overview`.",
+        )
+        .exposure(Exposure::DIRECT)
+        .route(
+            "overview",
+            (
+                tool,
+                |State(project): State<ProjectTools>,
+                 Parameters(args): Parameters<ProjectOverviewArgs>,
+                 request_context: RequestContext<RoleServer>| async move {
+                    let result = async {
+                        let context = api_context(&request_context)?;
+                        let overview = project
+                            .overview(&context, args)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        tool_result(&overview)
+                    }
+                    .await;
+                    into_call_result("project.overview", result)
+                },
+            ),
+        )
+        .with_state::<()>(project)
+}
+
+fn task_router(task: TaskTools) -> McpRouter<()> {
+    let tool = Tool::new(
+        "get",
+        "Return a work item with its description, comments, attachments, and related resources. The `id` accepts an internal work item ID or a serial number such as HHPX-1779. Relations are included by default. Images use pre-signed OSS URLs unless `imageMode` is `mcp`, which downloads them and returns native MCP image content blocks.",
+        schema_for_input::<TaskGetArgs>().expect("valid task.get input schema"),
+    )
+    .with_title("Get work item")
+    .with_raw_output_schema(schema_for_output::<TaskDetail>())
+    .with_annotations(read_only_annotations());
+
+    McpRouter::<TaskTools>::new()
+        .summary("Work item details, comments, and relations")
+        .description("Fetch a work item with comments, attachments, and relations via `task.get`.")
+        .exposure(Exposure::DIRECT)
+        .route(
+            "get",
+            (
+                tool,
+                |State(task): State<TaskTools>,
+                 Parameters(args): Parameters<TaskGetArgs>,
+                 request_context: RequestContext<RoleServer>| async move {
+                    let result = async {
+                        let context = api_context(&request_context)?;
+                        let mut detail =
+                            task.get(&context, args).await.map_err(|error| error.to_string())?;
+                        task_result(&mut detail)
+                    }
+                    .await;
+                    into_call_result("task.get", result)
+                },
+            ),
+        )
+        .with_state::<()>(task)
+}
+
+fn effort_router(effort: EffortTools) -> McpRouter<()> {
+    let tool = Tool::new(
+        "monthly",
+        "Return the current user's actual effort for a calendar month. The month uses Asia/Shanghai dates and defaults to the current month. The current month is reported through today; past months cover the full month. `concise` returns daily totals, while `detailed` also includes records with work item serial numbers and subjects.",
+        schema_for_input::<EffortMonthlyArgs>().expect("valid effort.monthly input schema"),
+    )
+    .with_title("Monthly effort")
+    .with_raw_output_schema(schema_for_output::<EffortMonthly>())
+    .with_annotations(read_only_annotations());
+
+    McpRouter::<EffortTools>::new()
+        .summary("Monthly work effort reports")
+        .description("Summarize the current user's registered effort by calendar month via `effort.monthly`.")
+        .exposure(Exposure::DIRECT)
+        .route(
+            "monthly",
+            (
+                tool,
+                |State(effort): State<EffortTools>,
+                 Parameters(args): Parameters<EffortMonthlyArgs>,
+                 request_context: RequestContext<RoleServer>| async move {
+                    let result = async {
+                        let context = api_context(&request_context)?;
+                        let report = effort
+                            .monthly(&context, args)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        tool_result(&report)
+                    }
+                    .await;
+                    into_call_result("effort.monthly", result)
+                },
+            ),
+        )
+        .with_state::<()>(effort)
+}
+
+fn read_only_annotations() -> ToolAnnotations {
+    ToolAnnotations::new().read_only(true).idempotent(true).open_world(true)
 }
 
 fn is_supported_route_name(name: &str) -> bool {
@@ -498,6 +530,10 @@ mod tests {
         }
         assert!(code_mode.get_tool("list_projects").is_none());
         assert_eq!(code_mode.manifest().routes.len(), LOCAL_TOOL_NAMES.len() + 1);
+        let group_paths: Vec<&str> =
+            code_mode.manifest().groups.iter().map(|group| group.path.as_str()).collect();
+        assert_eq!(group_paths, ["effort", "platform", "project", "task"]);
+        assert!(code_mode.manifest().groups.iter().all(|group| group.summary.is_some()));
         assert!(code_mode.render_dts().contains("list_projects"));
     }
 
@@ -540,16 +576,24 @@ mod tests {
                 let plain_text = plain_js.content[0].as_text().unwrap().text.as_str();
                 assert!(plain_text.contains("42"), "{plain_text}");
 
-                let inner_call = client
-                    .call_tool(CallToolRequestParams::new("execute_code").with_arguments(
-                        serde_json::json!({"code": "return await tools.platform.about_me({});"})
-                            .as_object()
-                            .unwrap()
-                            .clone(),
-                    ))
+                let local_in_js = client
+                    .call_tool(
+                        CallToolRequestParams::new("execute_code").with_arguments(
+                            serde_json::json!({"code": "return typeof tools.platform;"})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                        ),
+                    )
                     .await?;
-                let inner_text = inner_call.content[0].as_text().unwrap().text.as_str();
-                assert!(inner_text.contains("missing HTTP request context"), "{inner_text}");
+                let local_in_js_text = local_in_js.content[0].as_text().unwrap().text.as_str();
+                assert!(local_in_js_text.contains("undefined"), "{local_in_js_text}");
+
+                let direct_call =
+                    client.call_tool(CallToolRequestParams::new("platform.about_me")).await?;
+                assert_eq!(direct_call.is_error, Some(true));
+                let direct_text = direct_call.content[0].as_text().unwrap().text.as_str();
+                assert!(direct_text.contains("missing HTTP request context"), "{direct_text}");
 
                 client.cancel().await?;
                 Ok::<(), Box<dyn std::error::Error>>(())
