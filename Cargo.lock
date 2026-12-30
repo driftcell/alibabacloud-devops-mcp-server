@@ -185,6 +185,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
+dependencies = [
+ "fastrand",
+ "tokio",
+]
+
+[[package]]
 name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -422,6 +432,12 @@ dependencies = [
  "event-listener",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "find-msvc-tools"
@@ -2324,6 +2340,7 @@ name = "yunxiao-client"
 version = "0.1.0"
 dependencies = [
  "asyncband",
+ "backon",
  "http",
  "reqwest",
  "serde",
@@ -2331,6 +2348,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -2376,6 +2394,7 @@ name = "yunxiao-upstream"
 version = "0.1.0"
 dependencies = [
  "asyncband",
+ "backon",
  "reqwest",
  "rmcp",
  "serde",

@@ -8,6 +8,7 @@ authors.workspace = true
 
 [dependencies]
 asyncband.workspace = true
+backon.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true

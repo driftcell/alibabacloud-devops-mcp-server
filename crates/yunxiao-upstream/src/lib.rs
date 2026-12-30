@@ -5,6 +5,7 @@ use std::{
 };
 
 use asyncband::rwlock::RwLock;
+use backon::{ExponentialBuilder, Retryable};
 use reqwest::{Client, StatusCode, header::HeaderMap, redirect::Policy};
 use rmcp::model::ToolAnnotations;
 use serde::Serialize;
@@ -16,7 +17,8 @@ use yunxiao_client::{ApiContext, PerUserRateLimiter, RequestGateConfig};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const CATALOG_TTL: Duration = Duration::from_secs(600);
 const MAX_CATALOG_PAGES: usize = 20;
-const MAX_RPC_ATTEMPTS: u8 = 3;
+const MAX_RPC_RETRIES: usize = 2;
+const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct UpstreamService {
@@ -169,10 +171,12 @@ impl UpstreamService {
         method: &str,
         params: Value,
     ) -> Result<Value, UpstreamError> {
-        let mut attempt = 1_u8;
-        let (content_type, body) = loop {
+        let is_tool_call = method == "tools/call";
+        let attempt = || async {
+            // Permit is held only for one HTTP attempt and dropped on closure return,
+            // before backon sleeps for the next retry.
             let permit = self.gate.acquire(context).await;
-            let response = match self
+            let response = self
                 .request(context, connection)
                 .json(&json!({
                     "jsonrpc": "2.0",
@@ -182,32 +186,22 @@ impl UpstreamService {
                 }))
                 .send()
                 .await
-            {
-                Ok(response) => response,
-                Err(source) => {
-                    drop(permit);
-                    if attempt < MAX_RPC_ATTEMPTS && (source.is_connect() || source.is_timeout()) {
-                        tokio::time::sleep(retry_delay(attempt, None)).await;
-                        attempt += 1;
-                        continue;
+                .map_err(|source| {
+                    let transport_retryable = source.is_connect() || source.is_timeout();
+                    RpcAttemptError {
+                        retryable: rpc_should_retry(is_tool_call, None, transport_retryable),
+                        retry_after: None,
+                        error: UpstreamError::Request(source),
                     }
-                    return Err(UpstreamError::Request(source));
-                }
-            };
+                })?;
 
             let status = response.status();
-            if attempt < MAX_RPC_ATTEMPTS
-                && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            {
-                let headers = response.headers().clone();
-                drop(response);
-                drop(permit);
-                tokio::time::sleep(retry_delay(attempt, Some(&headers))).await;
-                attempt += 1;
-                continue;
-            }
             if !status.is_success() {
-                return Err(UpstreamError::Http(status));
+                return Err(RpcAttemptError {
+                    retryable: rpc_should_retry(is_tool_call, Some(status), false),
+                    retry_after: retry_after_delay(response.headers()),
+                    error: UpstreamError::Http(status),
+                });
             }
             let content_type = response
                 .headers()
@@ -215,10 +209,23 @@ impl UpstreamService {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
                 .to_owned();
-            let body = response.text().await.map_err(UpstreamError::Request)?;
+            let body = response.text().await.map_err(|source| RpcAttemptError {
+                retryable: rpc_should_retry(is_tool_call, None, false),
+                retry_after: None,
+                error: UpstreamError::Request(source),
+            })?;
             drop(permit);
-            break (content_type, body);
+            Ok((content_type, body))
         };
+
+        let (content_type, body) = attempt
+            .retry(rpc_backoff())
+            .when(|err: &RpcAttemptError| err.retryable)
+            .adjust(|err: &RpcAttemptError, candidate| {
+                candidate.map(|delay| err.retry_after.unwrap_or(delay))
+            })
+            .await
+            .map_err(|err| err.error)?;
         let value = if content_type.contains("text/event-stream") {
             parse_sse(&body)?
         } else {
@@ -331,15 +338,38 @@ fn hex(bytes: Vec<u8>) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn retry_delay(attempt: u8, headers: Option<&HeaderMap>) -> Duration {
-    if let Some(seconds) = headers
-        .and_then(|headers| headers.get("retry-after"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-    {
-        return Duration::from_secs(seconds).min(Duration::from_secs(2));
+struct RpcAttemptError {
+    retryable: bool,
+    retry_after: Option<Duration>,
+    error: UpstreamError,
+}
+
+fn rpc_backoff() -> ExponentialBuilder {
+    ExponentialBuilder::default()
+        .with_min_delay(Duration::from_millis(100))
+        .with_max_delay(Duration::from_secs(2))
+        .with_max_times(MAX_RPC_RETRIES)
+        .with_jitter()
+}
+
+fn rpc_should_retry(
+    is_tool_call: bool,
+    status: Option<StatusCode>,
+    transport_retryable: bool,
+) -> bool {
+    if is_tool_call {
+        // tools/call may invoke non-idempotent upstream tools; never re-send on timeout/5xx.
+        return matches!(status, Some(s) if s == StatusCode::TOO_MANY_REQUESTS);
     }
-    Duration::from_millis(100 * 2_u64.pow(u32::from(attempt.saturating_sub(1))))
+    match status {
+        Some(status) => status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
+        None => transport_retryable,
+    }
+}
+
+fn retry_after_delay(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers.get("retry-after")?.to_str().ok()?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER_DELAY))
 }
 
 fn parse_sse(body: &str) -> Result<Value, UpstreamError> {
@@ -410,11 +440,17 @@ mod tests {
     }
 
     #[test]
-    fn retry_delay_honors_retry_after_with_cap_and_backs_off() {
+    fn retry_after_is_capped_and_tool_calls_only_retry_on_429() {
         let mut headers = HeaderMap::new();
         headers.insert("retry-after", HeaderValue::from_static("5"));
-        assert_eq!(retry_delay(1, Some(&headers)), Duration::from_secs(2));
-        assert_eq!(retry_delay(1, None), Duration::from_millis(100));
-        assert_eq!(retry_delay(2, None), Duration::from_millis(200));
+        assert_eq!(retry_after_delay(&headers), Some(Duration::from_secs(2)));
+
+        assert!(rpc_should_retry(false, Some(StatusCode::BAD_GATEWAY), false));
+        assert!(rpc_should_retry(false, None, true));
+        assert!(!rpc_should_retry(false, Some(StatusCode::BAD_REQUEST), false));
+
+        assert!(rpc_should_retry(true, Some(StatusCode::TOO_MANY_REQUESTS), false));
+        assert!(!rpc_should_retry(true, Some(StatusCode::BAD_GATEWAY), false));
+        assert!(!rpc_should_retry(true, None, true));
     }
 }

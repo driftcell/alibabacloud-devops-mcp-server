@@ -6,6 +6,7 @@ mod workitem;
 
 use std::{borrow::Cow, fmt, time::Duration};
 
+use backon::{ExponentialBuilder, Retryable};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header::AUTHORIZATION};
 use reqwest::{Client, redirect::Policy};
 use serde::de::DeserializeOwned;
@@ -196,7 +197,7 @@ impl YunxiaoClient {
         path: &str,
         body: &Value,
     ) -> Result<(), ClientError> {
-        self.send_bytes(context, Method::PUT, path, Some(body), RequestKind::IdempotentWrite)
+        self.send::<Value>(context, Method::PUT, path, Some(body), RequestKind::IdempotentWrite)
             .await
             .map(|_| ())
     }
@@ -207,14 +208,9 @@ impl YunxiaoClient {
         path: &str,
         body: &Value,
     ) -> Result<Value, ClientError> {
-        let (bytes, _) = self
-            .send_bytes(context, Method::POST, path, Some(body), RequestKind::NonIdempotentWrite)
-            .await?;
-        if bytes.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&bytes)
-            .map_err(|source| ClientError::Decode { path: path.to_owned(), source })
+        self.send::<Value>(context, Method::POST, path, Some(body), RequestKind::NonIdempotentWrite)
+            .await
+            .map(|(value, _)| value)
     }
 
     async fn send<T>(
@@ -228,96 +224,66 @@ impl YunxiaoClient {
     where
         T: DeserializeOwned,
     {
-        let (bytes, headers) = self.send_bytes(context, method, path, body, kind).await?;
-        serde_json::from_slice::<T>(&bytes)
-            .map(|data| (data, headers))
-            .map_err(|source| ClientError::Decode { path: path.to_owned(), source })
-    }
-
-    async fn send_bytes(
-        &self,
-        context: &ApiContext,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-        kind: RequestKind,
-    ) -> Result<(Vec<u8>, HeaderMap), ClientError> {
         let url = format!("{}{path}", context.site.base_url());
-        let mut attempt = 1_u8;
+        let auth = context.authorization.clone();
+        let raw_token = raw_bearer_token(&context.authorization);
 
-        loop {
+        let attempt = || async {
+            // Permit is acquired per attempt and dropped when this closure returns, so
+            // backon backoff sleeps never hold in-flight concurrency permits.
             let permit = self.gate.acquire(context).await;
-            let mut request = self
-                .http
-                .request(method.clone(), &url)
-                .header(AUTHORIZATION, context.authorization.clone());
-            if let Some(raw_token) = raw_bearer_token(&context.authorization) {
+            let mut request = self.http.request(method.clone(), &url).header(AUTHORIZATION, &auth);
+            if let Some(raw_token) = &raw_token {
                 request = request.header("x-yunxiao-token", raw_token);
             }
             if let Some(body) = body {
                 request = request.json(body);
             }
 
-            let response = match request.send().await {
-                Ok(response) => response,
-                Err(source) => {
-                    drop(permit);
-                    if kind != RequestKind::NonIdempotentWrite
-                        && attempt < MAX_ATTEMPTS
-                        && retryable_error(&source)
-                    {
-                        tokio::time::sleep(retry_delay(attempt, None)).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(ClientError::Request { path: path.to_owned(), source });
-                }
-            };
-
+            let response =
+                request.send().await.map_err(|source| AttemptError::transport(path, source))?;
             let status = response.status();
             let headers = response.headers().clone();
-            let retry_status = match kind {
-                RequestKind::ReadOnly | RequestKind::IdempotentWrite => retryable_status(status),
-                RequestKind::NonIdempotentWrite => status == StatusCode::TOO_MANY_REQUESTS,
-            };
-            if attempt < MAX_ATTEMPTS && retry_status {
-                drop(response);
-                drop(permit);
-                tokio::time::sleep(retry_delay(attempt, Some(&headers))).await;
-                attempt += 1;
-                continue;
-            }
-
             if !status.is_success() {
                 let body = response.text().await.unwrap_or_else(|error| {
                     format!("failed to read upstream error response: {error}")
                 });
-                return Err(ClientError::Upstream {
-                    path: path.to_owned(),
-                    status,
-                    body: truncate(&body, 2_048),
-                });
+                return Err(AttemptError::status(path, status, &headers, truncate(&body, 2_048)));
             }
 
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(source)
-                    if kind != RequestKind::NonIdempotentWrite
-                        && attempt < MAX_ATTEMPTS
-                        && (source.is_timeout() || source.is_body()) =>
-                {
-                    drop(permit);
-                    tokio::time::sleep(retry_delay(attempt, None)).await;
-                    attempt += 1;
-                    continue;
-                }
-                Err(source) => return Err(ClientError::Request { path: path.to_owned(), source }),
-            };
+            let bytes =
+                response.bytes().await.map_err(|source| AttemptError::body(path, source))?;
             drop(permit);
-            return Ok((bytes.to_vec(), headers));
-        }
+
+            if kind == RequestKind::IdempotentWrite || bytes.iter().all(u8::is_ascii_whitespace) {
+                return serde_json::from_value(Value::Null)
+                    .map(|value| (value, headers))
+                    .map_err(|source| AttemptError::decode(path, source));
+            }
+            serde_json::from_slice::<T>(&bytes)
+                .map(|data| (data, headers))
+                .map_err(|source| AttemptError::decode(path, source))
+        };
+
+        attempt
+            .retry(retry_backoff())
+            .when(|err: &AttemptError| should_retry(kind, err.signal))
+            .adjust(|err: &AttemptError, candidate| adjusted_delay(err.retry_after, candidate))
+            .notify(|err: &AttemptError, delay| {
+                tracing::debug!(
+                    path = %path,
+                    delay_ms = delay.as_millis(),
+                    retry_after_ms = err.retry_after.map(|d| d.as_millis()),
+                    "retrying Yunxiao OpenAPI request"
+                );
+            })
+            .await
+            .map_err(AttemptError::into_client_error)
     }
 }
+
+const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_TIMES: usize = MAX_ATTEMPTS as usize - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestKind {
@@ -326,15 +292,119 @@ enum RequestKind {
     NonIdempotentWrite,
 }
 
-fn raw_bearer_token(header: &HeaderValue) -> Option<String> {
-    let value = header.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
-        .then(|| token.trim().to_owned())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetrySignal {
+    Connect,
+    Timeout,
+    TransportOther,
+    Status(StatusCode),
+    BodyRetryable,
+    BodyOther,
+    Decode,
 }
 
-fn retryable_error(error: &reqwest::Error) -> bool {
-    error.is_connect() || error.is_timeout()
+struct AttemptError {
+    path: String,
+    signal: RetrySignal,
+    retry_after: Option<Duration>,
+    detail: AttemptErrorDetail,
+}
+
+enum AttemptErrorDetail {
+    Transport(reqwest::Error),
+    Status(StatusCode, String),
+    Body(reqwest::Error),
+    Decode(serde_json::Error),
+}
+
+impl AttemptError {
+    fn transport(path: &str, source: reqwest::Error) -> Self {
+        let signal = if source.is_connect() {
+            RetrySignal::Connect
+        } else if source.is_timeout() {
+            RetrySignal::Timeout
+        } else {
+            RetrySignal::TransportOther
+        };
+        Self {
+            path: path.to_owned(),
+            signal,
+            retry_after: None,
+            detail: AttemptErrorDetail::Transport(source),
+        }
+    }
+
+    fn status(path: &str, status: StatusCode, headers: &HeaderMap, body: String) -> Self {
+        Self {
+            path: path.to_owned(),
+            signal: RetrySignal::Status(status),
+            retry_after: retry_after_from_headers(headers),
+            detail: AttemptErrorDetail::Status(status, body),
+        }
+    }
+
+    fn body(path: &str, source: reqwest::Error) -> Self {
+        let signal = if source.is_timeout() || source.is_body() {
+            RetrySignal::BodyRetryable
+        } else {
+            RetrySignal::BodyOther
+        };
+        Self {
+            path: path.to_owned(),
+            signal,
+            retry_after: None,
+            detail: AttemptErrorDetail::Body(source),
+        }
+    }
+
+    fn decode(path: &str, source: serde_json::Error) -> Self {
+        Self {
+            path: path.to_owned(),
+            signal: RetrySignal::Decode,
+            retry_after: None,
+            detail: AttemptErrorDetail::Decode(source),
+        }
+    }
+
+    fn into_client_error(self) -> ClientError {
+        match self.detail {
+            AttemptErrorDetail::Transport(source) | AttemptErrorDetail::Body(source) => {
+                ClientError::Request { path: self.path, source }
+            }
+            AttemptErrorDetail::Status(status, body) => {
+                ClientError::Upstream { path: self.path, status, body }
+            }
+            AttemptErrorDetail::Decode(source) => ClientError::Decode { path: self.path, source },
+        }
+    }
+}
+
+fn retry_backoff() -> ExponentialBuilder {
+    ExponentialBuilder::default()
+        .with_min_delay(Duration::from_millis(100))
+        .with_max_delay(Duration::from_secs(2))
+        .with_max_times(MAX_RETRY_TIMES)
+        .with_jitter()
+}
+
+fn should_retry(kind: RequestKind, signal: RetrySignal) -> bool {
+    match kind {
+        RequestKind::ReadOnly => match signal {
+            RetrySignal::Connect | RetrySignal::Timeout | RetrySignal::BodyRetryable => true,
+            RetrySignal::Status(status) => retryable_status(status),
+            RetrySignal::Decode => true,
+            RetrySignal::TransportOther | RetrySignal::BodyOther => false,
+        },
+        RequestKind::IdempotentWrite => match signal {
+            RetrySignal::Connect | RetrySignal::Timeout | RetrySignal::BodyRetryable => true,
+            RetrySignal::Status(status) => retryable_status(status),
+            RetrySignal::TransportOther | RetrySignal::BodyOther | RetrySignal::Decode => false,
+        },
+        RequestKind::NonIdempotentWrite => matches!(
+            signal,
+            RetrySignal::Status(status) if status == StatusCode::TOO_MANY_REQUESTS
+        ),
+    }
 }
 
 fn retryable_status(status: StatusCode) -> bool {
@@ -348,18 +418,20 @@ fn retryable_status(status: StatusCode) -> bool {
     )
 }
 
-fn retry_delay(attempt: u8, headers: Option<&HeaderMap>) -> Duration {
-    const MAX_DELAY: Duration = Duration::from_secs(2);
+fn retry_after_from_headers(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers.get("retry-after")?.to_str().ok()?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER_DELAY))
+}
 
-    if let Some(seconds) = headers
-        .and_then(|headers| headers.get("retry-after"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-    {
-        return Duration::from_secs(seconds).min(MAX_DELAY);
-    }
+fn adjusted_delay(retry_after: Option<Duration>, candidate: Option<Duration>) -> Option<Duration> {
+    candidate.map(|default_delay| retry_after.unwrap_or(default_delay))
+}
 
-    Duration::from_millis(100 * 2_u64.pow(u32::from(attempt.saturating_sub(1))))
+fn raw_bearer_token(header: &HeaderValue) -> Option<String> {
+    let value = header.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
+        .then(|| token.trim().to_owned())
 }
 
 pub(crate) fn projex_path(
@@ -395,6 +467,8 @@ fn truncate(value: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -466,11 +540,106 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_capped() {
+    fn retry_after_is_capped_and_preserves_backoff_exhaustion() {
         let mut headers = HeaderMap::new();
         headers.insert("retry-after", HeaderValue::from_static("30"));
-        assert_eq!(retry_delay(1, Some(&headers)), Duration::from_secs(2));
-        assert_eq!(retry_delay(2, None), Duration::from_millis(200));
+        assert_eq!(retry_after_from_headers(&headers), Some(Duration::from_secs(2)));
+        assert_eq!(
+            adjusted_delay(Some(Duration::from_secs(2)), Some(Duration::from_millis(200))),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            adjusted_delay(Some(Duration::from_millis(500)), Some(Duration::from_millis(200))),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(adjusted_delay(Some(Duration::from_secs(1)), None), None);
+        assert_eq!(
+            adjusted_delay(None, Some(Duration::from_millis(100))),
+            Some(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn retry_policy_matches_request_kind_for_all_signals() {
+        let signals = [
+            (RetrySignal::Connect, true, true, false),
+            (RetrySignal::Timeout, true, true, false),
+            (RetrySignal::TransportOther, false, false, false),
+            (RetrySignal::Status(StatusCode::TOO_MANY_REQUESTS), true, true, true),
+            (RetrySignal::Status(StatusCode::BAD_GATEWAY), true, true, false),
+            (RetrySignal::Status(StatusCode::BAD_REQUEST), false, false, false),
+            (RetrySignal::BodyRetryable, true, true, false),
+            (RetrySignal::BodyOther, false, false, false),
+            (RetrySignal::Decode, true, false, false),
+        ];
+        for (signal, read_only, idempotent, non_idempotent) in signals {
+            assert_eq!(should_retry(RequestKind::ReadOnly, signal), read_only, "{signal:?}");
+            assert_eq!(
+                should_retry(RequestKind::IdempotentWrite, signal),
+                idempotent,
+                "{signal:?}"
+            );
+            assert_eq!(
+                should_retry(RequestKind::NonIdempotentWrite, signal),
+                non_idempotent,
+                "{signal:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backon_caps_attempts_at_max_and_honors_retry_after_sleep() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen_times = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+
+        let f = {
+            let attempt_counter = Arc::clone(&attempts);
+            let times_log = Arc::clone(&seen_times);
+            move || {
+                let attempts = Arc::clone(&attempt_counter);
+                let seen_times = Arc::clone(&times_log);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    seen_times.lock().await.push(tokio::time::Instant::now());
+                    if attempts.load(Ordering::SeqCst) == 1 {
+                        Err(AttemptError {
+                            path: "/test".into(),
+                            signal: RetrySignal::Status(StatusCode::TOO_MANY_REQUESTS),
+                            retry_after: Some(Duration::from_secs(1)),
+                            detail: AttemptErrorDetail::Status(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "limited".into(),
+                            ),
+                        })
+                    } else {
+                        Err(AttemptError {
+                            path: "/test".into(),
+                            signal: RetrySignal::Status(StatusCode::BAD_GATEWAY),
+                            retry_after: None,
+                            detail: AttemptErrorDetail::Status(
+                                StatusCode::BAD_GATEWAY,
+                                "bad".into(),
+                            ),
+                        })
+                    }
+                }
+            }
+        };
+
+        let result: Result<(), AttemptError> = f
+            .retry(retry_backoff())
+            .when(|err: &AttemptError| should_retry(RequestKind::ReadOnly, err.signal))
+            .adjust(|err: &AttemptError, candidate| adjusted_delay(err.retry_after, candidate))
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), MAX_ATTEMPTS as usize);
+        let times = seen_times.lock().await;
+        assert_eq!(times.len(), MAX_ATTEMPTS as usize);
+        assert_eq!(times[1].saturating_duration_since(start), Duration::from_secs(1));
     }
 
     #[test]
