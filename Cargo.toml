@@ -25,6 +25,7 @@ authors = ["driftcell <driftcell@icloud.com>"]
 anyhow = "1.0.105"
 askama = "0.16.1"
 asyncband = { version = "0.9.0", default-features = false, features = ["mutex", "rwlock", "semaphore"] }
+backon = { version = "1.7.1", default-features = false, features = ["std", "tokio-sleep"] }
 axum = "0.8.9"
 jiff = "1.1.1"
 futures = "0.3.34"

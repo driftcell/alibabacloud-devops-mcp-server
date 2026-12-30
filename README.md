@@ -69,7 +69,7 @@ cargo run --release
 http://localhost:3000/mcp
 ```
 
-服务内置基于 [asyncband](https://github.com/apache/asyncband) 的按用户限流：以 Bearer Token（哈希后）和站点为维度隔离令牌桶与并发信号量，不同用户互不争抢额度（OpenAPI 与上游 MCP 请求分别限流，重试期间不占用并发许可）。可通过环境变量调整每个用户的 OpenAPI 限流额度：
+服务内置基于 [asyncband](https://github.com/apache/asyncband) 的按用户限流：以 Bearer Token（哈希后）和站点为维度隔离令牌桶与并发信号量，不同用户互不争抢额度（OpenAPI 与上游 MCP 请求分别限流）。重试退避由 [backon](https://github.com/Xuanwo/backon) 驱动（指数退避 + jitter，优先遵守 `Retry-After`），每次重试独立获取限流许可且退避期间不占用并发信号量；非幂等写（评论 `POST`、上游 `tools/call`）只对 HTTP 429 重试，避免超时重试产生重复写入。可通过环境变量调整每个用户的 OpenAPI 限流额度：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
