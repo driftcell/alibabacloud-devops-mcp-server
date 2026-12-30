@@ -7,26 +7,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use yunxiao_client::{
-    ApiContext, ClientError, ExternalRelationCategory, OssClient, OssError, WorkItem, WorkItemFile,
-    WorkItemNamedItem, WorkItemRelationType, WorkItemUser, YunxiaoClient,
+    ApiContext, ClientError, ExternalRelationCategory, WorkItem, WorkItemFile, WorkItemNamedItem,
+    WorkItemRelationType, WorkItemUser, YunxiaoClient,
 };
 
-use crate::{ImageMode, MediaItem, RenderMarkdown, RichTextView, finalize_text, parse_rich_text};
+use crate::{MediaItem, RenderMarkdown, RichTextView, finalize_text, parse_rich_text};
 
 const CONCURRENCY: usize = 4;
 const MAX_MEDIA: usize = 20;
-const MAX_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
 const MAX_RELATED_WORKITEMS: usize = 20;
 
 #[derive(Clone)]
 pub struct TaskTools {
     client: YunxiaoClient,
-    oss: OssClient,
 }
 
 impl TaskTools {
-    pub fn new(client: YunxiaoClient) -> Result<Self, TaskError> {
-        Ok(Self { client, oss: OssClient::new().map_err(OssError::Request)? })
+    pub fn new(client: YunxiaoClient) -> Self {
+        Self { client }
     }
 
     pub async fn get(
@@ -127,29 +125,15 @@ impl TaskTools {
             &mut attachments,
         )
         .await?;
-        description.text = finalize_text(&description.text, &description.media, args.image_mode)
-            .map_err(TaskError::Media)?;
+        description.text =
+            finalize_text(&description.text, &description.media).map_err(TaskError::Media)?;
         for comment in &mut comments {
-            comment.content.text =
-                finalize_text(&comment.content.text, &comment.content.media, args.image_mode)
-                    .map_err(TaskError::Media)?;
-        }
-
-        if args.image_mode == ImageMode::Mcp {
-            self.download_media(&mut description.media).await?;
-            for comment in &mut comments {
-                self.download_media(&mut comment.content.media).await?;
-            }
-            for attachment in &mut attachments {
-                if attachment.media.is_image {
-                    self.download_media(std::slice::from_mut(&mut attachment.media)).await?;
-                }
-            }
+            comment.content.text = finalize_text(&comment.content.text, &comment.content.media)
+                .map_err(TaskError::Media)?;
         }
 
         Ok(TaskDetail {
             task: TaskSummary::new(work_item),
-            image_mode: args.image_mode,
             description,
             comments,
             attachments,
@@ -198,33 +182,6 @@ impl TaskTools {
         }
         for attachment in attachments {
             apply_files(std::slice::from_mut(&mut attachment.media), &files);
-        }
-        Ok(())
-    }
-
-    async fn download_media(&self, media: &mut [MediaItem]) -> Result<(), TaskError> {
-        if media.len() > MAX_MEDIA {
-            return Err(TaskError::TooManyMedia);
-        }
-        let mut pending = Vec::new();
-        for (index, item) in media.iter().enumerate().filter(|(_, item)| item.is_image) {
-            let url = item
-                .url
-                .clone()
-                .ok_or_else(|| TaskError::Media(format!("{} has no OSS URL", item.marker)))?;
-            pending.push(
-                async move { self.oss.download_image(&url).await.map(|image| (index, image)) },
-            );
-        }
-
-        let mut total_bytes = 0_usize;
-        let mut requests = stream::iter(pending).buffer_unordered(CONCURRENCY);
-        while let Some((index, image)) = requests.try_next().await? {
-            total_bytes = total_bytes.saturating_add(image.bytes.len());
-            if total_bytes > MAX_DOWNLOAD_BYTES {
-                return Err(TaskError::TooManyDownloadBytes);
-            }
-            media[index].downloaded = Some(image);
         }
         Ok(())
     }
@@ -383,16 +340,12 @@ fn apply_files(media: &mut [MediaItem], files: &HashMap<String, WorkItemFile>) {
 pub enum TaskError {
     #[error(transparent)]
     Client(#[from] ClientError),
-    #[error(transparent)]
-    Oss(#[from] OssError),
     #[error("organizationId is required when the current user has no last-used organization")]
     MissingOrganization,
     #[error("media error: {0}")]
     Media(String),
     #[error("the work item contains more than {MAX_MEDIA} media items")]
     TooManyMedia,
-    #[error("downloaded images exceed the 20 MiB total limit")]
-    TooManyDownloadBytes,
     #[error("the work item has more than {MAX_RELATED_WORKITEMS} distinct related work items")]
     TooManyRelations,
 }
@@ -405,9 +358,6 @@ pub struct TaskGetArgs {
     /// Central-edition organization ID. Defaults to the current user's last-used organization.
     #[serde(default)]
     pub organization_id: Option<String>,
-    /// `url` embeds pre-signed OSS URLs; `mcp` downloads images and returns MCP image content.
-    #[serde(default)]
-    pub image_mode: ImageMode,
     /// Include work item, external resource, and testcase relations. Defaults to true.
     #[serde(default = "default_true")]
     pub include_relations: bool,
@@ -421,23 +371,10 @@ const fn default_true() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct TaskDetail {
     pub task: TaskSummary,
-    pub image_mode: ImageMode,
     pub description: RichTextView,
     pub comments: Vec<CommentView>,
     pub attachments: Vec<AttachmentView>,
     pub relations: TaskRelations,
-}
-
-impl TaskDetail {
-    pub fn media_mut(&mut self) -> impl Iterator<Item = &mut MediaItem> {
-        let comments = &mut self.comments;
-        let attachments = &mut self.attachments;
-        self.description
-            .media
-            .iter_mut()
-            .chain(comments.iter_mut().flat_map(|comment| comment.content.media.iter_mut()))
-            .chain(attachments.iter_mut().map(|attachment| &mut attachment.media))
-    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -655,7 +592,7 @@ pub struct TaskTestcaseRelation {
 
 impl RenderMarkdown for TaskDetail {
     fn render_markdown(&self) -> Result<String, askama::Error> {
-        TaskDetailTemplate { detail: self, mcp: self.image_mode == ImageMode::Mcp }.render()
+        TaskDetailTemplate { detail: self }.render()
     }
 }
 
@@ -663,5 +600,4 @@ impl RenderMarkdown for TaskDetail {
 #[template(path = "task/get.md")]
 struct TaskDetailTemplate<'a> {
     detail: &'a TaskDetail,
-    mcp: bool,
 }
