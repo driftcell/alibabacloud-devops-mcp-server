@@ -5,6 +5,7 @@ use std::{
 };
 
 use reqwest::{Client, StatusCode, redirect::Policy};
+use rmcp::model::ToolAnnotations;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -210,6 +211,8 @@ pub struct ToolMeta {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolAnnotations>,
 }
 
 impl ToolMeta {
@@ -230,6 +233,10 @@ impl ToolMeta {
                 .unwrap_or_default()
                 .to_owned(),
             input_schema,
+            annotations: value
+                .get("annotations")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok()),
         })
     }
 }
