@@ -1,6 +1,7 @@
 mod effort;
 mod platform;
 mod project;
+mod rate_limit;
 mod workitem;
 
 use std::{borrow::Cow, fmt, time::Duration};
@@ -14,6 +15,7 @@ use thiserror::Error;
 pub use effort::EffortRecord;
 pub use platform::{Organization, PlatformUser};
 pub use project::{Project, ProjectCreator, ProjectPage, ProjectStatus, WorkItemCountScope};
+pub use rate_limit::{PerUserRateLimiter, RequestGateConfig, RequestGateGuard};
 pub use workitem::{
     ExternalRelationCategory, WorkItem, WorkItemAttachment, WorkItemComment, WorkItemCreator,
     WorkItemCustomField, WorkItemExternalRelation, WorkItemFieldValue, WorkItemFile, WorkItemLabel,
@@ -128,11 +130,11 @@ pub enum ClientError {
     },
     #[error("{path} returned HTTP {status}: {body}")]
     Upstream { path: String, status: StatusCode, body: String },
-    #[error("failed to decode {path} response")]
+    #[error("failed to decode {path} response: {source}")]
     Decode {
         path: String,
         #[source]
-        source: reqwest::Error,
+        source: serde_json::Error,
     },
     #[error("invalid pagination response from {ORGANIZATIONS_PATH}: {0}")]
     Pagination(&'static str),
@@ -147,10 +149,15 @@ pub enum ClientError {
 #[derive(Clone)]
 pub struct YunxiaoClient {
     http: Client,
+    gate: PerUserRateLimiter,
 }
 
 impl YunxiaoClient {
     pub fn new() -> Result<Self, ClientError> {
+        Self::with_gate_config(RequestGateConfig::from_env())
+    }
+
+    pub fn with_gate_config(gate_config: RequestGateConfig) -> Result<Self, ClientError> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
@@ -158,7 +165,7 @@ impl YunxiaoClient {
             .user_agent(concat!("yunxiao-mcp-server/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(ClientError::Build)?;
-        Ok(Self { http })
+        Ok(Self { http, gate: PerUserRateLimiter::new(gate_config) })
     }
 
     async fn get<T>(&self, context: &ApiContext, path: &str) -> Result<(T, HeaderMap), ClientError>
@@ -194,6 +201,7 @@ impl YunxiaoClient {
         let mut attempt = 1_u8;
 
         loop {
+            let permit = self.gate.acquire(context).await;
             let mut request = self
                 .http
                 .request(method.clone(), &url)
@@ -205,6 +213,7 @@ impl YunxiaoClient {
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(source) => {
+                    drop(permit);
                     if attempt < MAX_ATTEMPTS && retryable_error(&source) {
                         tokio::time::sleep(retry_delay(attempt, None)).await;
                         attempt += 1;
@@ -217,6 +226,8 @@ impl YunxiaoClient {
             let status = response.status();
             let headers = response.headers().clone();
             if attempt < MAX_ATTEMPTS && retryable_status(status) {
+                drop(response);
+                drop(permit);
                 tokio::time::sleep(retry_delay(attempt, Some(&headers))).await;
                 attempt += 1;
                 continue;
@@ -233,11 +244,30 @@ impl YunxiaoClient {
                 });
             }
 
-            return response
-                .json::<T>()
-                .await
-                .map(|data| (data, headers))
-                .map_err(|source| ClientError::Decode { path: path.to_owned(), source });
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(source)
+                    if attempt < MAX_ATTEMPTS && (source.is_timeout() || source.is_body()) =>
+                {
+                    drop(permit);
+                    tokio::time::sleep(retry_delay(attempt, None)).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(source) => return Err(ClientError::Request { path: path.to_owned(), source }),
+            };
+            drop(permit);
+
+            match serde_json::from_slice::<T>(&bytes) {
+                Ok(data) => return Ok((data, headers)),
+                Err(_) if attempt < MAX_ATTEMPTS => {
+                    tokio::time::sleep(retry_delay(attempt, None)).await;
+                    attempt += 1;
+                }
+                Err(source) => {
+                    return Err(ClientError::Decode { path: path.to_owned(), source });
+                }
+            }
         }
     }
 }

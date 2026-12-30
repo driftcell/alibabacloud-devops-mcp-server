@@ -1,7 +1,6 @@
-use std::{
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
+
+use asyncband::{mutex::Mutex, rwlock::RwLock};
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -49,7 +48,7 @@ struct ServerShared {
     upstream: UpstreamService,
     local_code_mode: CodeMode,
     cached: RwLock<Option<CachedCodeMode>>,
-    build_lock: tokio::sync::Mutex<()>,
+    build_lock: Mutex<()>,
 }
 
 struct CachedCodeMode {
@@ -73,13 +72,14 @@ impl YunxiaoServer {
                 upstream,
                 local_code_mode,
                 cached: RwLock::new(None),
-                build_lock: tokio::sync::Mutex::new(()),
+                build_lock: Mutex::new(()),
             }),
         })
     }
 
-    fn cached_code_mode(&self, key: &str) -> Option<CodeMode> {
-        self.shared.cached.read().ok()?.as_ref().and_then(|cached| {
+    async fn cached_code_mode(&self, key: &str) -> Option<CodeMode> {
+        let guard = self.shared.cached.read().await;
+        guard.as_ref().and_then(|cached| {
             if cached.key == key { Some(cached.code_mode.clone()) } else { None }
         })
     }
@@ -94,12 +94,12 @@ impl YunxiaoServer {
             McpError::internal_error(format!("failed to load upstream catalog: {error}"), None)
         })?;
         let key = format!("{}:{}", api_context.site().mcp_url(), catalog.version);
-        if let Some(code_mode) = self.cached_code_mode(&key) {
+        if let Some(code_mode) = self.cached_code_mode(&key).await {
             return Ok(code_mode);
         }
 
-        let _permit = self.shared.build_lock.lock().await;
-        if let Some(code_mode) = self.cached_code_mode(&key) {
+        let _guard = self.shared.build_lock.lock().await;
+        if let Some(code_mode) = self.cached_code_mode(&key).await {
             return Ok(code_mode);
         }
 
@@ -116,9 +116,8 @@ impl YunxiaoServer {
             McpError::internal_error(format!("failed to build code mode: {error}"), None)
         })?;
 
-        if let Ok(mut cached) = self.shared.cached.write() {
-            *cached = Some(CachedCodeMode { key, code_mode: code_mode.clone() });
-        }
+        *self.shared.cached.write().await =
+            Some(CachedCodeMode { key, code_mode: code_mode.clone() });
         Ok(code_mode)
     }
 }
