@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
@@ -12,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::{Mutex, watch};
 use yunxiao_client::{ApiContext, PerUserRateLimiter, RequestGateConfig};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -19,12 +21,18 @@ const CATALOG_TTL: Duration = Duration::from_secs(600);
 const MAX_CATALOG_PAGES: usize = 20;
 const MAX_RPC_RETRIES: usize = 2;
 const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(2);
+const CATALOG_RPC_TIMEOUT: Duration = Duration::from_secs(8);
+const CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+type CatalogFetchResult = Result<Arc<Catalog>, Arc<UpstreamError>>;
 
 #[derive(Clone)]
 pub struct UpstreamService {
     http: Client,
     catalogs: Arc<RwLock<HashMap<String, Arc<Catalog>>>>,
+    inflight: Arc<Mutex<HashMap<String, watch::Receiver<Option<CatalogFetchResult>>>>>,
     gate: PerUserRateLimiter,
+    endpoint_override: Option<String>,
 }
 
 impl UpstreamService {
@@ -47,24 +55,93 @@ impl UpstreamService {
         Ok(Self {
             http,
             catalogs: Arc::new(RwLock::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
             gate: PerUserRateLimiter::new(gate_config),
+            endpoint_override: None,
         })
     }
 
-    pub async fn catalog(&self, context: &ApiContext) -> Result<Arc<Catalog>, UpstreamError> {
-        let key = cache_key(context);
+    pub async fn catalog(&self, context: &ApiContext) -> Result<Arc<Catalog>, Arc<UpstreamError>> {
+        let key = self.cache_key(context);
+        let existing = self.catalogs.read().await.get(&key).cloned();
+        if let Some(catalog) = &existing
+            && catalog.fetched_at.elapsed() < CATALOG_TTL
         {
-            let catalogs = self.catalogs.read().await;
-            if let Some(catalog) = catalogs.get(&key)
-                && catalog.fetched_at.elapsed() < CATALOG_TTL
-            {
-                return Ok(catalog.clone());
-            }
+            return Ok(catalog.clone());
+        }
+        if let Some(stale) = existing {
+            self.spawn_fetch(context.clone(), key).await;
+            return Ok(stale);
         }
 
-        let catalog = Arc::new(self.fetch_catalog(context).await?);
-        self.catalogs.write().await.insert(key, catalog.clone());
-        Ok(catalog)
+        let rx = self.spawn_fetch(context.clone(), key.clone()).await;
+        match wait_fetch(rx).await {
+            Ok(catalog) => Ok(catalog),
+            Err(error) => {
+                if let Some(stale) = self.catalogs.read().await.get(&key).cloned() {
+                    tracing::warn!(error = %error, "serving stale upstream catalog after fetch failure");
+                    Ok(stale)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn spawn_fetch(
+        &self,
+        context: ApiContext,
+        key: String,
+    ) -> watch::Receiver<Option<CatalogFetchResult>> {
+        let mut inflight = self.inflight.lock().await;
+        if let Some(rx) = inflight.get(&key) {
+            return rx.clone();
+        }
+
+        let (tx, rx) = watch::channel(None);
+        inflight.insert(key.clone(), rx.clone());
+        drop(inflight);
+
+        let service = self.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result: CatalogFetchResult =
+                match tokio::time::timeout(CATALOG_FETCH_TIMEOUT, service.fetch_catalog(&context))
+                    .await
+                {
+                    Ok(Ok(catalog)) => {
+                        let catalog = Arc::new(catalog);
+                        service.catalogs.write().await.insert(key.clone(), Arc::clone(&catalog));
+                        tracing::info!(
+                            elapsed_ms = started.elapsed().as_millis(),
+                            tools = catalog.tools.len(),
+                            "upstream catalog refreshed"
+                        );
+                        Ok(catalog)
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            elapsed_ms = started.elapsed().as_millis(),
+                            error = ?error,
+                            "upstream catalog fetch failed"
+                        );
+                        Err(Arc::new(error))
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            elapsed_ms = started.elapsed().as_millis(),
+                            timeout_secs = CATALOG_FETCH_TIMEOUT.as_secs(),
+                            "upstream catalog fetch timed out"
+                        );
+                        Err(Arc::new(UpstreamError::CatalogTimeout))
+                    }
+                };
+            // Remove before notifying so concurrent callers never attach to a finished slot.
+            service.inflight.lock().await.remove(&key);
+            let _ = tx.send(Some(result));
+        });
+
+        rx
     }
 
     pub async fn call_tool(
@@ -72,10 +149,10 @@ impl UpstreamService {
         context: &ApiContext,
         name: &str,
         arguments: Value,
-    ) -> Result<Value, UpstreamError> {
+    ) -> Result<Value, Arc<UpstreamError>> {
         let catalog = self.catalog(context).await?;
         if !catalog.tools.iter().any(|tool| tool.name == name) {
-            return Err(UpstreamError::UnknownTool(name.to_owned()));
+            return Err(Arc::new(UpstreamError::UnknownTool(name.to_owned())));
         }
         let result = self
             .rpc(
@@ -84,8 +161,9 @@ impl UpstreamService {
                 "tools/call",
                 json!({"name": name, "arguments": arguments}),
             )
-            .await?;
-        unwrap_tool_result(result)
+            .await
+            .map_err(Arc::new)?;
+        unwrap_tool_result(result).map_err(Arc::new)
     }
 
     async fn fetch_catalog(&self, context: &ApiContext) -> Result<Catalog, UpstreamError> {
@@ -153,6 +231,7 @@ impl UpstreamService {
         let permit = self.gate.acquire(context).await;
         let response = self
             .request(context, connection)
+            .timeout(CATALOG_RPC_TIMEOUT)
             .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .send()
             .await
@@ -176,8 +255,11 @@ impl UpstreamService {
             // Permit is held only for one HTTP attempt and dropped on closure return,
             // before backon sleeps for the next retry.
             let permit = self.gate.acquire(context).await;
-            let response = self
-                .request(context, connection)
+            let mut builder = self.request(context, connection);
+            if !is_tool_call {
+                builder = builder.timeout(CATALOG_RPC_TIMEOUT);
+            }
+            let response = builder
                 .json(&json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -240,10 +322,28 @@ impl UpstreamService {
             .ok_or(UpstreamError::InvalidResponse("JSON-RPC response is missing result"))
     }
 
+    #[cfg(test)]
+    fn with_endpoint_override(mut self, url: String) -> Self {
+        self.endpoint_override = Some(url);
+        self
+    }
+
+    fn mcp_url<'a>(&'a self, context: &'a ApiContext) -> Cow<'a, str> {
+        match &self.endpoint_override {
+            Some(url) => Cow::Borrowed(url.as_str()),
+            None => context.site().mcp_url(),
+        }
+    }
+
+    fn cache_key(&self, context: &ApiContext) -> String {
+        let digest = Sha256::digest(context.authorization().as_bytes());
+        format!("{}:{}", self.mcp_url(context), hex(digest.to_vec()))
+    }
+
     fn request(&self, context: &ApiContext, connection: &Connection) -> reqwest::RequestBuilder {
         let mut request = self
             .http
-            .post(context.site().mcp_url().as_ref())
+            .post(self.mcp_url(context).as_ref())
             .header("authorization", context.authorization().clone())
             .header("accept", "application/json, text/event-stream")
             .header("content-type", "application/json");
@@ -311,8 +411,12 @@ pub struct Connection {
 pub enum UpstreamError {
     #[error("failed to build upstream HTTP client")]
     Build(#[source] reqwest::Error),
-    #[error("upstream request failed")]
+    #[error("upstream request failed: {0}")]
     Request(#[source] reqwest::Error),
+    #[error("upstream catalog fetch timed out")]
+    CatalogTimeout,
+    #[error("upstream catalog fetch task dropped before completing")]
+    CatalogAborted,
     #[error("upstream returned HTTP {0}")]
     Http(StatusCode),
     #[error("upstream returned an invalid response: {0}")]
@@ -329,9 +433,16 @@ pub enum UpstreamError {
     Tool(String),
 }
 
-fn cache_key(context: &ApiContext) -> String {
-    let digest = Sha256::digest(context.authorization().as_bytes());
-    format!("{}:{}", context.site().mcp_url(), hex(digest.to_vec()))
+async fn wait_fetch(mut rx: watch::Receiver<Option<CatalogFetchResult>>) -> CatalogFetchResult {
+    loop {
+        let current = rx.borrow_and_update().clone();
+        if let Some(result) = current {
+            return result;
+        }
+        if rx.changed().await.is_err() {
+            return Err(Arc::new(UpstreamError::CatalogAborted));
+        }
+    }
 }
 
 fn hex(bytes: Vec<u8>) -> String {
@@ -417,9 +528,167 @@ fn tool_text(result: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
     use reqwest::header::HeaderValue;
+    use serde_json::json;
+    use yunxiao_client::ApiSite;
 
     use super::*;
+
+    struct MockUpstream {
+        init_calls: AtomicUsize,
+        tools_calls: AtomicUsize,
+        init_delay: Duration,
+        tools_delay: Duration,
+    }
+
+    async fn start_mock(
+        init_delay: Duration,
+        tools_delay: Duration,
+    ) -> (String, Arc<MockUpstream>) {
+        let state = Arc::new(MockUpstream {
+            init_calls: AtomicUsize::new(0),
+            tools_calls: AtomicUsize::new(0),
+            init_delay,
+            tools_delay,
+        });
+        let app = Router::new().route("/mcp", post(mock_mcp)).with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/mcp"), state)
+    }
+
+    async fn mock_mcp(
+        State(state): State<Arc<MockUpstream>>,
+        Json(body): Json<Value>,
+    ) -> impl IntoResponse {
+        let method = body.get("method").and_then(Value::as_str).unwrap_or_default();
+        match method {
+            "initialize" => {
+                state.init_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(state.init_delay).await;
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}}}
+                }))
+                .into_response()
+            }
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/list" => {
+                state.tools_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(state.tools_delay).await;
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"tools": [{
+                        "name": "demo_tool",
+                        "description": "demo",
+                        "inputSchema": {"type": "object"}
+                    }]}
+                }))
+                .into_response()
+            }
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        }
+    }
+
+    fn test_context() -> ApiContext {
+        ApiContext::new(ApiSite::Central, HeaderValue::from_static("Bearer test-token-123"))
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_callers_share_a_single_fetch() {
+        let (url, mock) = start_mock(Duration::from_millis(80), Duration::from_millis(20)).await;
+        let service = UpstreamService::new().unwrap().with_endpoint_override(url);
+        let context = test_context();
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let service = service.clone();
+            let context = context.clone();
+            set.spawn(async move { service.catalog(&context).await });
+        }
+        while let Some(joined) = set.join_next().await {
+            assert_eq!(joined.unwrap().expect("catalog").tools.len(), 1);
+        }
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.tools_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_caller_does_not_abort_detached_catalog_fetch() {
+        let (url, mock) = start_mock(Duration::from_millis(20), Duration::from_millis(250)).await;
+        let service = UpstreamService::new().unwrap().with_endpoint_override(url);
+        let context = test_context();
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(50), service.catalog(&context)).await;
+        assert!(cancelled.is_err(), "first caller should time out before fetch finishes");
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = Instant::now();
+        let catalog = service.catalog(&context).await.expect("cached after background fetch");
+        assert_eq!(catalog.tools.len(), 1);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_catalog_returns_immediately_and_refreshes_in_background() {
+        let (url, mock) = start_mock(Duration::from_millis(20), Duration::from_millis(200)).await;
+        let service = UpstreamService::new().unwrap().with_endpoint_override(url);
+        let context = test_context();
+
+        let first = service.catalog(&context).await.expect("initial catalog");
+        assert_eq!(first.tools[0].name, "demo_tool");
+
+        let stale = Arc::new(Catalog {
+            version: "stale-version".into(),
+            fetched_at: Instant::now() - CATALOG_TTL - Duration::from_secs(1),
+            connection: first.connection.clone(),
+            tools: first.tools.clone(),
+        });
+        service.catalogs.write().await.insert(service.cache_key(&context), stale.clone());
+
+        let started = Instant::now();
+        let cached = service.catalog(&context).await.expect("stale catalog");
+        assert!(started.elapsed() < Duration::from_millis(80));
+        assert!(Arc::ptr_eq(&cached, &stale));
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let refreshed = service.catalog(&context).await.expect("refreshed catalog");
+        assert!(!Arc::ptr_eq(&refreshed, &stale));
+        assert_eq!(mock.init_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_serving_stale_catalog() {
+        let service = UpstreamService::new().unwrap();
+        let broken = service.with_endpoint_override("http://127.0.0.1:1/mcp".into());
+        let context = test_context();
+
+        let stale = Arc::new(Catalog {
+            version: "stale-version".into(),
+            fetched_at: Instant::now() - CATALOG_TTL - Duration::from_secs(1),
+            connection: Connection::default(),
+            tools: Vec::new(),
+        });
+        broken.catalogs.write().await.insert(broken.cache_key(&context), stale.clone());
+
+        let served = broken.catalog(&context).await.expect("stale fallback");
+        assert!(Arc::ptr_eq(&served, &stale));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let served_again = broken.catalog(&context).await.expect("stale fallback again");
+        assert!(Arc::ptr_eq(&served_again, &stale));
+    }
 
     #[test]
     fn unwraps_structured_and_json_text_results() {
