@@ -292,7 +292,7 @@ impl UpstreamService {
                 .unwrap_or_default()
                 .to_owned();
             let body = response.text().await.map_err(|source| RpcAttemptError {
-                retryable: rpc_should_retry(is_tool_call, None, false),
+                retryable: rpc_should_retry(is_tool_call, None, source.is_timeout()),
                 retry_after: None,
                 error: UpstreamError::Request(source),
             })?;

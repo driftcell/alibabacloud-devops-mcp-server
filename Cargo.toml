@@ -30,7 +30,7 @@ axum = "0.8.9"
 jiff = "1.1.1"
 futures = "0.3.34"
 http = "1.6.0"
-reqwest = { version = "0.13.6", default-features = false, features = ["charset", "http2", "json", "rustls"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["charset", "gzip", "http2", "json", "rustls"] }
 rmcp = { version = "3.17.1", default-features = false, features = ["macros", "schemars", "server", "transport-streamable-http-server"] }
 rmcp-router = { version = "0.13.1", features = ["codemode"] }
 schemars = "1.2.3"
