@@ -454,7 +454,8 @@ impl ServerHandler for YunxiaoServer {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        self.code_mode_for(&context).await?.list_tools(request, context).await
+        // Upstream routes are CODE_MODE_ONLY, so tools/list is identical without fetching the catalog.
+        self.shared.local_code_mode.list_tools(request, context).await
     }
 
     async fn call_tool(
@@ -595,6 +596,37 @@ mod tests {
         assert_eq!(group_paths, ["effort", "platform", "project", "task"]);
         assert!(code_mode.manifest().groups.iter().all(|group| group.summary.is_some()));
         assert!(code_mode.render_dts().contains("list_projects"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_tools_succeeds_without_loading_upstream_catalog() {
+        use rmcp::ServiceExt;
+
+        let (platform, project, task, effort, upstream) = tools();
+        let server = YunxiaoServer::new(platform, project, task, effort, upstream).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+
+        let (server_res, client_res) = tokio::join!(
+            async move {
+                let running = server.serve(server_io).await?;
+                running.waiting().await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            },
+            async move {
+                let client = ().serve(client_io).await?;
+                let listed = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.list_all_tools(),
+                )
+                .await?
+                .expect("list_tools");
+                assert_eq!(listed.len(), LOCAL_TOOL_NAMES.len() + META_TOOL_NAMES.len());
+                client.cancel().await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            }
+        );
+        server_res.expect("server task");
+        client_res.expect("client task");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
